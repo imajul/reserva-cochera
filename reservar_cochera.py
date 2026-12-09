@@ -28,9 +28,6 @@ PARKALOT_URL    = "https://app.parkalot.io/#/client"
 EMAIL           = os.environ.get("PARKALOT_EMAIL", "")
 PASSWORD        = os.environ.get("PARKALOT_PASSWORD", "")
 
-# Notificaciones WhatsApp vía CallMeBot (opcional)
-WHATSAPP_PHONE  = os.environ.get("WHATSAPP_PHONE", "")   # Ej: 5491112345678
-WHATSAPP_APIKEY = os.environ.get("WHATSAPP_APIKEY", "")
 
 # Orden de prioridad de cocheras
 COCHERAS_PRIORIDAD = [255, 254, 256, 257, 252, 253, 258]
@@ -57,19 +54,7 @@ def ahora_arg() -> datetime:
     return datetime.now(TZ_ARG)
 
 def enviar_whatsapp(mensaje: str):
-    if not WHATSAPP_PHONE or not WHATSAPP_APIKEY:
-        log.info("WhatsApp no configurado — omitiendo notificación.")
-        return
-    try:
-        texto = urllib.parse.quote(mensaje)
-        url = (
-            f"https://api.callmebot.com/whatsapp.php"
-            f"?phone={WHATSAPP_PHONE}&text={texto}&apikey={WHATSAPP_APIKEY}"
-        )
-        with urllib.request.urlopen(url, timeout=10) as resp:
-            log.info(f"📲 WhatsApp enviado ✓ (status {resp.status})")
-    except Exception as e:
-        log.warning(f"No se pudo enviar WhatsApp: {e}")
+    pass
 
 def debe_ejecutar_hoy() -> bool:
     return ahora_arg().date().weekday() in DIAS_EJECUCION
