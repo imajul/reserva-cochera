@@ -853,7 +853,7 @@ def main():
     resultado = {}
     lock = threading.Lock()
 
-    COCHERAS_PARALELAS = [255, 254, 256, 257]
+    COCHERAS_PARALELAS = [255, 254, 256, 257, 252, 253, 258]
     log.info(f"Lanzando {len(COCHERAS_PARALELAS)} sesiones paralelas: {COCHERAS_PARALELAS}")
 
     threads = [
