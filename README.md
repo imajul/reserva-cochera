@@ -11,9 +11,9 @@ Parkalot habilita las reservas del día siguiente a las **16:00 ARG** en punto. 
 **Qué hace el programa, paso a paso:**
 
 1. A las **15:55 ARG** se activa automáticamente (de domingo a jueves)
-2. Espera hasta las **15:59** y abre 4 navegadores simultáneos con tu cuenta de Parkalot
+2. Espera hasta las **15:59** y abre 7 navegadores simultáneos con tu cuenta de Parkalot
 3. Cada navegador se posiciona en una cochera prioritaria diferente antes de las 16:00
-4. En el instante exacto de las **16:00:00**, los 4 presionan el botón RESERVE al mismo tiempo
+4. En el instante exacto de las **16:00:00**, los 7 presionan el botón RESERVE al mismo tiempo
 5. El primero que logre reservar gana — los demás se detienen automáticamente
 6. Si ninguno pudo reservar (cocheras tomadas), intenta con cualquier otra disponible
 7. Te manda un mensaje de WhatsApp confirmando qué cochera quedó reservada (opcional)
@@ -26,6 +26,9 @@ Parkalot habilita las reservas del día siguiente a las **16:00 ARG** en punto. 
 | 2° (paralela) | **254** |
 | 3° (paralela) | **256** |
 | 4° (paralela) | **257** |
+| 5° (paralela) | **252** |
+| 6° (paralela) | **253** |
+| 7° (paralela) | **258** |
 | Fallback | cualquier disponible |
 
 **Días de ejecución:**
@@ -94,15 +97,6 @@ El script necesita tu email y contraseña de Parkalot para poder loguearse. Esto
 |----------------------------------|-------|
 | `PARKALOT_EMAIL` | Tu email de Parkalot |
 | `PARKALOT_PASSWORD` | Tu contraseña de Parkalot |
-
-**Opcional — notificaciones por WhatsApp:**
-
-Si querés recibir un mensaje cuando se concrete la reserva, necesitás configurar CallMeBot. Seguí las instrucciones en [callmebot.com/blog/free-whatsapp-api](https://www.callmebot.com/blog/free-whatsapp-api/) y luego creá estos dos secrets adicionales:
-
-| Nombre exacto | Valor |
-|---------------|-------|
-| `WHATSAPP_PHONE` | Tu número internacional sin `+` (ej: `5491112345678`) |
-| `WHATSAPP_APIKEY` | La API key que te da CallMeBot |
 
 ---
 
@@ -216,14 +210,14 @@ Repetí el Paso 4 para generar uno nuevo y actualizalo en cron-job.org.
 
 Editá esta línea en `reservar_cochera.py`:
 ```python
-COCHERAS_PRIORIDAD = [255, 254, 256, 257]  # De mayor a menor preferencia
+COCHERAS_PRIORIDAD = [255, 254, 256, 257, 252, 253, 258]  # De mayor a menor preferencia
 ```
 
 ### Cambiar qué cocheras se intentan en paralelo
 
 Editá esta línea en `main()` dentro de `reservar_cochera.py`:
 ```python
-COCHERAS_PARALELAS = [255, 254, 256, 257]  # Estas cuatro se intentan al mismo tiempo a las 16:00
+COCHERAS_PARALELAS = [255, 254, 256, 257, 252, 253, 258]  # Estas siete se intentan al mismo tiempo a las 16:00
 ```
 
 ### Cambiar los días de ejecución
