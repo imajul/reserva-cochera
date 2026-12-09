@@ -425,40 +425,15 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
             continue
 
         if not reserve_btn.is_enabled():
-            # Parkalot puede mostrar el botón deshabilitado transitoriamente al abrirse
-            # la ventana de reservas. Un refresh rápido fuerza el estado real sin esperar.
-            log.info(f"Cochera {cochera_num}: RESERVE deshabilitado — intentando refresh rápido...")
-            screenshot(page, f"{prefix}_cochera_{cochera_num}_disabled_pre_refresh")
-
-            page.reload(wait_until="domcontentloaded")
-            page.wait_for_timeout(500)
-            screenshot(page, f"{prefix}_cochera_{cochera_num}_post_reload")
-
-            elemento_post = _reubicar_cochera(cochera_num)
-            if elemento_post is None:
-                log.warning(f"Cochera {cochera_num}: no hallada tras refresh — saltando")
-                screenshot(page, f"{prefix}_cochera_{cochera_num}_no_hallada_post_refresh")
-                continue
-
-            try:
-                elemento_post.scroll_into_view_if_needed()
-                elemento_post.click()
-            except Exception:
-                log.warning(f"Cochera {cochera_num}: click falló tras refresh — saltando")
-                continue
-            page.wait_for_timeout(300)
-            screenshot(page, f"{prefix}_cochera_{cochera_num}_sel_post_refresh")
-
-            reserve_btn = page.locator("button.MuiLoadingButton-root:has-text('Reserve')").first
-            try:
-                reserve_btn.wait_for(timeout=3000)
-            except PlaywrightTimeoutError:
-                log.warning(f"Cochera {cochera_num}: botón RESERVE no encontrado tras refresh — saltando")
-                screenshot(page, f"{prefix}_cochera_{cochera_num}_sin_reserve_post_refresh")
-                continue
-
+            # Esperar brevemente por si el botón está deshabilitado de forma transitoria
+            # al abrirse el panel de detalle. NO recargar la página: un page.reload()
+            # destruye los elementos [data-item-index] del virtual scroll, impidiendo
+            # encontrar cocheras en el resto de la iteración.
+            log.info(f"Cochera {cochera_num}: RESERVE deshabilitado — esperando 2s...")
+            screenshot(page, f"{prefix}_cochera_{cochera_num}_disabled")
+            page.wait_for_timeout(2000)
             if not reserve_btn.is_enabled():
-                log.warning(f"Cochera {cochera_num}: RESERVE sigue deshabilitado tras refresh — ya reservada. Siguiente...")
+                log.warning(f"Cochera {cochera_num}: RESERVE sigue deshabilitado — ya reservada. Siguiente...")
                 screenshot(page, f"{prefix}_cochera_{cochera_num}_ocupada")
                 continue
 
