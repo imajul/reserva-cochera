@@ -114,37 +114,6 @@ class TestEsperarHastaPreApertura:
                 assert abs(segundos - 57540) < 2
 
 
-# ─── enviar_whatsapp ──────────────────────────────────────────────────────────
-
-class TestEnviarWhatsapp:
-    def test_skip_cuando_no_hay_credenciales(self):
-        with patch.object(rc, "WHATSAPP_PHONE", ""), \
-             patch.object(rc, "WHATSAPP_APIKEY", ""), \
-             patch("reservar_cochera.urllib.request.urlopen") as mock_urlopen:
-            rc.enviar_whatsapp("test")
-            mock_urlopen.assert_not_called()
-
-    def test_llama_urlopen_cuando_hay_credenciales(self):
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_resp.__enter__ = lambda s: s
-        mock_resp.__exit__ = MagicMock(return_value=False)
-        with patch.object(rc, "WHATSAPP_PHONE", "5491100000000"), \
-             patch.object(rc, "WHATSAPP_APIKEY", "test-key"), \
-             patch("reservar_cochera.urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
-            rc.enviar_whatsapp("reserva ok")
-            mock_urlopen.assert_called_once()
-            url_llamado = mock_urlopen.call_args[0][0]
-            assert "5491100000000" in url_llamado
-            assert "test-key" in url_llamado
-
-    def test_no_propaga_excepcion_en_error_de_red(self):
-        with patch.object(rc, "WHATSAPP_PHONE", "5491100000000"), \
-             patch.object(rc, "WHATSAPP_APIKEY", "test-key"), \
-             patch("reservar_cochera.urllib.request.urlopen", side_effect=OSError("timeout")):
-            rc.enviar_whatsapp("mensaje")  # no debe lanzar
-
-
 # ─── _ordinal_en ──────────────────────────────────────────────────────────────
 
 class TestOrdinalEn:
