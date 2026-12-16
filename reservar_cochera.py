@@ -42,10 +42,14 @@ MINUTO_APERTURA = 0
 INTERVALO_REINTENTO_SEG = 5
 TIMEOUT_ESPERA_MIN = 10
 
+_log_filename = f"reserva_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)]
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        logging.FileHandler(_log_filename, encoding="utf-8"),
+    ]
 )
 log = logging.getLogger(__name__)
 
@@ -363,7 +367,14 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
         screenshot(page, f"{prefix}_sin_cocheras")
         return False
 
-    log.info(f"Cocheras en lista: {sorted(cocheras_disponibles.keys())}")
+    cocheras_ordenadas = sorted(cocheras_disponibles.keys())
+    log.info(f"[ESTADO SIDEBAR] Cocheras visibles: {cocheras_ordenadas}")
+    # Loguear estado individual de cada cochera prioritaria
+    for cp in COCHERAS_PRIORIDAD:
+        estado = "VISIBLE" if cp in cocheras_disponibles else "AUSENTE"
+        log.info(f"[ESTADO SIDEBAR] Cochera {cp}: {estado}")
+    screenshot(page, f"{prefix}_sidebar_completo")
+    log.info(f"Cocheras en lista: {cocheras_ordenadas}")
 
     # ── Diagnóstico de prioridades ────────────────────────────────────────────
     prioridades_presentes = [c for c in COCHERAS_PRIORIDAD if c in cocheras_disponibles]
@@ -404,12 +415,14 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
     resultados_fallback = {}  # cochera_num → "tomada" | "no_encontrada" | "sin_reserve" | "rechazada" | "ok"
 
     for cochera_num in cocheras_a_intentar:
-        log.info(f"Seleccionando cochera {cochera_num}...")
+        log.info(f"[DECISIÓN] Intentando cochera {cochera_num} ({'prioritaria' if cochera_num in COCHERAS_PRIORIDAD else 'alternativa'})...")
         if not _buscar_y_clickear_cochera(page, cochera_num):
-            log.warning(f"Cochera {cochera_num}: no encontrada en sidebar — saltando")
+            log.warning(f"[DECISIÓN] Cochera {cochera_num}: no encontrada en sidebar — saltando")
             resultados_fallback[cochera_num] = "no_encontrada"
             continue
         screenshot(page, f"{prefix}_cochera_{cochera_num}_sel")
+        color = _color_sidebar(page, cochera_num)
+        log.info(f"[ESTADO SIDEBAR] Cochera {cochera_num} post-click: color={color}")
 
         reserve_btn = page.locator("button.MuiLoadingButton-root:has-text('Reserve')").first
         try:
@@ -791,6 +804,7 @@ def _sesion_cochera(cochera_num: int, resultado: dict, lock: threading.Lock) -> 
                 # El color solo es visible DESPUÉS de expandir el item (click),
                 # por lo que el chequeo pre-click siempre devolvía "desconocido".
                 # El estado real (verde/negro/rojo) se detecta en _reservar_en_detalle.
+                log.info(f"[DECISIÓN] [{prefix}] Intentando cochera {num} ({'prioritaria' if num in COCHERAS_PRIORIDAD else 'alternativa'})...")
                 screenshot(page, f"{prefix}_pre_click_{num}")
                 if not _buscar_y_clickear_cochera(page, num):
                     log.warning(f"[{prefix}] Cochera {num} no encontrada — siguiente")
