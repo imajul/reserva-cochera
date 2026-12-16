@@ -365,6 +365,13 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
 
     log.info(f"Cocheras en lista: {sorted(cocheras_disponibles.keys())}")
 
+    # ── Diagnóstico de prioridades ────────────────────────────────────────────
+    prioridades_presentes = [c for c in COCHERAS_PRIORIDAD if c in cocheras_disponibles]
+    prioridades_ausentes  = [c for c in COCHERAS_PRIORIDAD if c not in cocheras_disponibles]
+    log.info(f"[DIAGNÓSTICO] Prioritarias en lista (aún visibles): {prioridades_presentes}")
+    log.info(f"[DIAGNÓSTICO] Prioritarias ausentes (ya tomadas antes del fallback): {prioridades_ausentes}")
+    log.info(f"[DIAGNÓSTICO] Total disponibles en lista: {len(cocheras_disponibles)}")
+
     if solo_cocheras is not None:
         cocheras_a_intentar = [c for c in solo_cocheras if c in cocheras_disponibles]
         if not cocheras_a_intentar:
@@ -394,10 +401,13 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
             page.wait_for_timeout(200)
         return None
 
+    resultados_fallback = {}  # cochera_num → "tomada" | "no_encontrada" | "sin_reserve" | "rechazada" | "ok"
+
     for cochera_num in cocheras_a_intentar:
         log.info(f"Seleccionando cochera {cochera_num}...")
         if not _buscar_y_clickear_cochera(page, cochera_num):
             log.warning(f"Cochera {cochera_num}: no encontrada en sidebar — saltando")
+            resultados_fallback[cochera_num] = "no_encontrada"
             continue
         screenshot(page, f"{prefix}_cochera_{cochera_num}_sel")
 
@@ -407,6 +417,7 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
         except PlaywrightTimeoutError:
             log.warning(f"Cochera {cochera_num}: botón RESERVE no encontrado. Siguiente...")
             screenshot(page, f"{prefix}_cochera_{cochera_num}_sin_reserve")
+            resultados_fallback[cochera_num] = "sin_reserve"
             continue
 
         if not reserve_btn.is_enabled():
@@ -420,6 +431,7 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
             if not reserve_btn.is_enabled():
                 log.warning(f"Cochera {cochera_num}: RESERVE sigue deshabilitado — ya reservada. Siguiente...")
                 screenshot(page, f"{prefix}_cochera_{cochera_num}_ocupada")
+                resultados_fallback[cochera_num] = "tomada"
                 continue
 
         log.info(f"Cochera {cochera_num} disponible — reservando...")
@@ -456,17 +468,26 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
                 )
                 log.warning(f"Cochera {cochera_num}: '{texto_fallo}' — reserva rechazada. Siguiente...")
                 screenshot(page, f"{prefix}_rechazo_{cochera_num}")
+                resultados_fallback[cochera_num] = "rechazada_servidor"
                 break
             except PlaywrightTimeoutError:
                 pass
         else:
+            resultados_fallback[cochera_num] = "ok"
             log.info(f"✅ Reserva exitosa — Cochera {cochera_num}")
+            es_prioritaria = cochera_num in COCHERAS_PRIORIDAD
+            log.info(f"[RESUMEN FINAL] ✅ Cochera: {cochera_num} | Prioritaria: {'SÍ' if es_prioritaria else 'NO'} | Vía: fallback | Fecha: {fecha_manana_str()}")
             escribir_estado_cochera(cochera_num)
             enviar_whatsapp(
                 f"✅ Cochera {cochera_num} reservada para el {fecha_manana_str()} 🚗"
             )
             return True
 
+    # Resumen de lo intentado en fallback
+    tomadas       = [c for c, r in resultados_fallback.items() if r == "tomada"]
+    no_encontradas = [c for c, r in resultados_fallback.items() if r == "no_encontrada"]
+    rechazadas    = [c for c, r in resultados_fallback.items() if r == "rechazada_servidor"]
+    log.warning(f"[DIAGNÓSTICO] Fallback exhausto — tomadas: {tomadas}, no_encontradas: {no_encontradas}, rechazadas_servidor: {rechazadas}")
     log.warning("Se intentaron todas las cocheras disponibles — todas ocupadas.")
     screenshot(page, f"{prefix}_todas_ocupadas")
     return False
@@ -859,7 +880,8 @@ def main():
     cochera_ganadora = resultado.get("cochera")
 
     if reservado:
-        log.info(f"✅ Cochera {cochera_ganadora} reservada para el {fecha_manana_str()}")
+        es_prioritaria = cochera_ganadora in COCHERAS_PRIORIDAD
+        log.info(f"[RESUMEN FINAL] ✅ Cochera: {cochera_ganadora} | Prioritaria: {'SÍ' if es_prioritaria else 'NO'} | Vía: paralela | Fecha: {fecha_manana_str()}")
         escribir_estado_cochera(cochera_ganadora)
         enviar_whatsapp(
             f"✅ Cochera {cochera_ganadora} reservada para el {fecha_manana_str()} 🚗"
@@ -868,6 +890,7 @@ def main():
         return
 
     # ── Fallback: ninguna sesión paralela reservó ────────────────────────────
+    log.warning("[DIAGNÓSTICO] Paralelas fallidas — todas las cocheras prioritarias (252-258) rechazadas o tomadas")
     log.warning("⚠️  Ninguna sesión paralela concretó reserva — iniciando fallback...")
     TIMEOUT_FALLBACK_MIN = 5
     intentos = 0
