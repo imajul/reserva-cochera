@@ -171,7 +171,6 @@ La primera vez que se ejecute (al día siguiente hábil), podés ver qué pasó 
 ```
 reserva-cochera/
 ├── reservar_cochera.py      → Script principal
-├── cochera_hoy.json         → Cochera reservada (actualizado automáticamente)
 ├── requirements.txt         → Librerías Python necesarias
 ├── pytest.ini               → Configuración de tests
 ├── tests/
