@@ -18,7 +18,7 @@ import tempfile
 import argparse
 import subprocess
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
 REPO = "imajul/reserva-cochera"
 WORKFLOW_NAME = "Reserva Automática Cochera"
@@ -111,6 +111,8 @@ def classify_line(text: str) -> tuple[str, str]:
     t = text.lower()
     if "[resumen final]" in t:
         return "success", "resumen"
+    if "[waitlist]" in t:
+        return "info", "waitlist"
     if "[diagnóstico]" in t or "[diagnostico]" in t:
         if "fallback exhausto" in t or "paralelas fallidas" in t:
             return "warning", "diagnostico_fallo"
@@ -199,6 +201,264 @@ def extract_summary(lines: list[dict]) -> dict:
     return summary
 
 
+# ─── Pasos y tiempos ─────────────────────────────────────────────────────────
+
+
+ARG_OFFSET = timedelta(hours=-3)
+_PY_TS_RE = re.compile(r"(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),(\d{3}) \[")
+
+
+def line_time(line: dict):
+    """Timestamp UTC de la línea (prefiere el asctime de Python, con ms)."""
+    m = _PY_TS_RE.search(line["text"])
+    if m:
+        try:
+            return datetime.strptime(f"{m.group(1)}.{m.group(2)}", "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return line["ts"]
+
+
+def _find(lines, needle, last=False):
+    seq = reversed(lines) if last else lines
+    for l in seq:
+        if needle.lower() in l["text"].lower():
+            t = line_time(l)
+            if t:
+                return t, l["text"]
+    return None, None
+
+
+def _count(lines, needle) -> int:
+    return sum(1 for l in lines if needle.lower() in l["text"].lower())
+
+
+def fmt_arg(t) -> str:
+    return (t + ARG_OFFSET).strftime("%H:%M:%S.%f")[:-3] if t else "—"
+
+
+def fmt_rel(t, ref) -> str:
+    if not t or not ref:
+        return "—"
+    secs = (t - ref).total_seconds()
+    sign = "+" if secs >= 0 else "−"
+    secs = abs(secs)
+    if secs >= 60:
+        return f"{sign}{int(secs // 60)}m {secs % 60:04.1f}s"
+    return f"{sign}{secs:.1f}s"
+
+
+def extract_steps(lines: list[dict]) -> dict:
+    """Detecta los hitos del run y arma la tabla de pasos + narrativa."""
+    st = {}
+    st["inicio"], _ = _find(lines, "Reserva automática de cochera")
+    st["lanzadas"], txt = _find(lines, "sesiones paralelas:")
+    m = re.search(r"Lanzando (\d+) sesiones", txt or "")
+    st["n_sesiones"] = int(m.group(1)) if m else None
+    st["login_ini"], _ = _find(lines, "Sesión iniciada ✓")
+    st["login_fin"], _ = _find(lines, "Sesión iniciada ✓", last=True)
+    st["n_logins"] = _count(lines, "Sesión iniciada ✓")
+    st["details_primer"], _ = _find(lines, "Buscando botón DETAILS")
+    st["n_details_reintentos"] = _count(lines, "DETAILS no disponible aún")
+    st["mapa"], _ = _find(lines, "dentro del mapa ✓")
+    if not st["mapa"]:
+        st["mapa"], _ = _find(lines, "Click en DETAILS de mañana ✓")
+    st["primer_intento"], txt = _find(lines, "[DECISIÓN]")
+    st["waitlist"], _ = _find(lines, "[WAITLIST] Snapshot")
+    st["reserve_on"], txt = _find(lines, "RESERVE habilitado")
+    m = re.search(r"cochera (\d+)", txt or "")
+    st["reserve_on_cochera"] = int(m.group(1)) if m else None
+    st["click"], _ = _find(lines, "Click RESERVE ✓")
+    if not st["click"]:
+        st["click"], _ = _find(lines, "Click en RESERVE ✓")
+    st["rechazos"] = _count(lines, "reserva rechazada") + _count(lines, "rechazada por servidor")
+    st["rojas"] = _count(lines, "sidebar roja")
+    st["exito"], _ = _find(lines, "Reserva exitosa")
+    st["fallback"], _ = _find(lines, "iniciando fallback")
+    st["n_fallback"] = _count(lines, "[Fallback #")
+    st["fin"], _ = _find(lines, "[RESUMEN FINAL]")
+    if not st["fin"]:
+        st["fin"], _ = _find(lines, "No se pudo reservar", last=True)
+
+    ref = None
+    base = st["mapa"] or st["details_primer"] or st["inicio"]
+    if base:
+        b = base + ARG_OFFSET
+        ref = (b.replace(hour=16, minute=0, second=0, microsecond=0) - ARG_OFFSET)
+    st["apertura"] = ref
+    return st
+
+
+def build_steps_html(st: dict, summary: dict) -> str:
+    ref = st.get("apertura")
+    filas = [
+        ("inicio", "Arranque", "GitHub Actions dispara el script (cron-job.org a las 15:55 ARG)."),
+        ("lanzadas", "Sesiones lanzadas",
+         f"Se abren {st.get('n_sesiones') or '?'} navegadores en paralelo, uno por cochera prioritaria"
+         + (" + 1 observador de pre-reservas." if st.get("waitlist") else ".")),
+        ("login_ini", "Primer login OK", "Cada sesión espera hasta 60s antes de la apertura y hace login."),
+        ("login_fin", "Último login OK", f"{st.get('n_logins', 0)} logins exitosos en total."),
+        ("details_primer", "Primer intento DETAILS",
+         f"Buscan el botón DETAILS de mañana; reintentos sin éxito: {st.get('n_details_reintentos', 0)}."),
+        ("mapa", "Mapa abierto", "Apareció DETAILS y la primera sesión entró al mapa."),
+        ("primer_intento", "Cochera seleccionada", "Cada sesión clickea su cochera y vigila el botón RESERVE."),
+        ("waitlist", "Snapshot pre-reservas", "El observador lee el color de todas las cocheras (rojas = ya asignadas)."),
+        ("reserve_on", "RESERVE habilitado",
+         f"Parkalot habilita la reserva (cochera {st.get('reserve_on_cochera') or '?'})."),
+        ("click", "Click RESERVE", "La sesión ganadora envía la reserva."),
+        ("exito", "Reserva verificada", "Esperas fijas para descartar 'Not available'/'Failed'/rechazo silencioso."),
+        ("fallback", "Inicio fallback", f"Ninguna paralela reservó; intentos de fallback: {st.get('n_fallback', 0)}."),
+        ("fin", "Fin", "Resumen final escrito."),
+    ]
+    orden = {k: i for i, (k, _, _) in enumerate(filas)}
+    presentes = sorted((f for f in filas if st.get(f[0])), key=lambda f: (st[f[0]], orden[f[0]]))
+    rows, prev = "", None
+    for key, nombre, expl in presentes:
+        t = st[key]
+        delta = fmt_rel(t, prev) if prev else "—"
+        rows += (f"<tr><td><b>{esc(nombre)}</b></td><td class='ts'>{fmt_arg(t)}</td>"
+                 f"<td class='ts'>{fmt_rel(t, ref)}</td><td class='ts'>{delta}</td><td>{esc(expl)}</td></tr>\n")
+        prev = t
+
+    # Narrativa
+    p = []
+    if st.get("inicio"):
+        p.append(f"El script arrancó a las {fmt_arg(st['inicio'])[:8]} ARG y lanzó "
+                 f"{st.get('n_sesiones') or 'las'} sesiones paralelas.")
+    if st.get("login_ini") and st.get("login_fin"):
+        p.append(f"Los {st.get('n_logins')} logins se completaron entre {fmt_arg(st['login_ini'])[:8]} y {fmt_arg(st['login_fin'])[:8]}.")
+    if st.get("mapa"):
+        extra = f" después de {st['n_details_reintentos']} reintentos sin DETAILS (sumando todas las sesiones)" if st.get("n_details_reintentos") else ""
+        p.append(f"El botón DETAILS apareció y se entró al mapa a las {fmt_arg(st['mapa'])} ({fmt_rel(st['mapa'], ref)} desde las 16:00){extra}.")
+    if st.get("reserve_on"):
+        espera = fmt_rel(st["reserve_on"], st.get("mapa")) if st.get("mapa") else "—"
+        p.append(f"Con la cochera ya seleccionada, el botón RESERVE estuvo deshabilitado (negro) {espera.lstrip('+')} "
+                 f"hasta que Parkalot lo habilitó a las {fmt_arg(st['reserve_on'])} ({fmt_rel(st['reserve_on'], ref)}).")
+    if st.get("click") and st.get("reserve_on"):
+        p.append(f"El click en RESERVE salió {fmt_rel(st['click'], st['reserve_on']).lstrip('+')} después de habilitarse.")
+    if st.get("exito") and st.get("click"):
+        p.append(f"La verificación posterior (esperas fijas anti falso-positivo) tomó {fmt_rel(st['exito'], st['click']).lstrip('+')} "
+                 f"y confirmó la reserva a las {fmt_arg(st['exito'])[:8]}. Ese tiempo no retrasa la reserva: ya estaba enviada.")
+    if st.get("rojas"):
+        p.append(f"Hubo {st['rojas']} detecciones de cochera roja (tomada por otro) durante la carrera.")
+    if st.get("rechazos"):
+        p.append(f"Parkalot rechazó {st['rechazos']} intento(s) de reserva.")
+    if st.get("fallback"):
+        p.append(f"Ninguna sesión paralela reservó y se entró al fallback a las {fmt_arg(st['fallback'])[:8]} "
+                 f"({st.get('n_fallback', 0)} intentos).")
+    if summary.get("success"):
+        p.append(f"Resultado: cochera {summary.get('cochera')} "
+                 f"({'prioritaria' if (summary.get('prioritaria') or '').upper() in ('SÍ','SI') else 'no prioritaria'}, vía {summary.get('via')}).")
+    else:
+        p.append("Resultado: no se concretó ninguna reserva.")
+
+    return f"""
+<div class="section-title">Qué pasó hoy</div>
+<div class="narrativa">{' '.join(esc(x) for x in p)}</div>
+<table>
+  <thead><tr><th>Paso</th><th>Hora ARG</th><th>vs 16:00</th><th>Δ paso anterior</th><th>Qué se hizo</th></tr></thead>
+  <tbody>{rows}</tbody>
+</table>
+"""
+
+
+# ─── Pre-reservas (waitlist) ─────────────────────────────────────────────────
+
+def extract_waitlist(lines: list[dict]) -> dict | None:
+    """Parsea las líneas [WAITLIST] que loguea el observador."""
+    wl = None
+    for l in lines:
+        t = l["text"]
+        if "[WAITLIST] Snapshot" in t:
+            m = re.search(r"total: (\d+) \| pre-reservadas: (\d+) \| libres: (\d+) \| sin_clasificar: (\d+)", t)
+            if m:
+                wl = {"total": int(m.group(1)), "pre": int(m.group(2)), "libres": int(m.group(3)),
+                      "sin_clasificar": int(m.group(4)), "t": line_time(l),
+                      "rangos": "—", "lista": [], "zonas": None, "warning": None}
+        elif wl and "[WAITLIST] Pre-reservadas:" in t:
+            m = re.search(r"Pre-reservadas: (\[.*?\]) \(rangos: (.*)\)", t)
+            if m:
+                try:
+                    wl["lista"] = json.loads(m.group(1))
+                except Exception:
+                    pass
+                wl["rangos"] = m.group(2)
+        elif wl and "[WAITLIST] Pre-reservadas por zona" in t:
+            wl["zonas"] = t.split("zona:", 1)[-1].strip()
+        elif "[WAITLIST]" in t and ("después de una reserva" in t or "falló" in t or "no apareció" in t):
+            if wl:
+                wl["warning"] = t
+            else:
+                wl = {"error": t}
+    return wl
+
+
+def get_waitlist_history(current_run_id: int, token: str = None, n: int = 10) -> list[dict]:
+    """Busca el snapshot [WAITLIST] en los últimos n runs (fail-soft)."""
+    hist = []
+    try:
+        data = gh(f"repos/{REPO}/actions/runs?per_page=40", token=token)
+    except Exception:
+        return hist
+    for run in data.get("workflow_runs", []):
+        if len(hist) >= n:
+            break
+        if run.get("name") != WORKFLOW_NAME or run["id"] == current_run_id:
+            continue
+        if run.get("conclusion") not in ("success", "failure"):
+            continue
+        try:
+            jobs = get_jobs(run["id"], token)
+            job = next((j for j in jobs if "reserva" in j.get("name", "").lower()), None)
+            if not job:
+                continue
+            wl = extract_waitlist(parse_log_lines(get_job_logs(job["id"], token)))
+        except Exception:
+            continue
+        if wl and "pre" in wl:
+            hist.append({"fecha": run.get("created_at", "")[:10], "pre": wl["pre"],
+                         "total": wl["total"], "rangos": wl["rangos"]})
+    return hist
+
+
+def build_waitlist_html(wl: dict | None, st: dict, hist: list[dict]) -> str:
+    html = '<div class="section-title">Pre-reservas (waitlist) — nunca seleccionables a mano</div>\n'
+    if not wl:
+        html += ('<div class="diag-box">Sin dato: este run no tiene snapshot del observador '
+                 '(se agregó el 21/12/2026; los runs anteriores no lo incluyen).</div>\n')
+    elif "error" in wl:
+        html += f'<div class="diag-box warn">{esc(wl["error"])}</div>\n'
+    else:
+        confiable = True
+        nota = "Tomado antes de que RESERVE se habilitara para nadie: todo lo rojo ya estaba asignado (waitlist del mediodía o fija)."
+        if st.get("reserve_on") and wl.get("t") and wl["t"] > st["reserve_on"]:
+            confiable = False
+            nota = ("⚠️ El snapshot terminó DESPUÉS de que RESERVE se habilitara "
+                    f"({fmt_arg(wl['t'])} vs {fmt_arg(st['reserve_on'])}); puede incluir alguna reserva manual.")
+        html += f"""
+<div class="stat-row">
+  <div class="stat-box"><div class="label">Pre-reservadas</div><div class="value">{wl['pre']} / {wl['total']}</div></div>
+  <div class="stat-box"><div class="label">Rango(s)</div><div class="value" style="font-size:1rem">{esc(wl['rangos'])}</div></div>
+  <div class="stat-box"><div class="label">Libres al abrir</div><div class="value">{wl['libres']}</div></div>
+  <div class="stat-box"><div class="label">Snapshot</div><div class="value" style="font-size:1rem">{fmt_arg(wl.get('t'))} ({fmt_rel(wl.get('t'), st.get('apertura'))})</div></div>
+</div>
+<div class="diag-box {'ok' if confiable else 'warn'}">{esc(nota)}</div>
+"""
+        if wl.get("zonas"):
+            html += f'<div class="diag-box">Por zona: {esc(wl["zonas"])}</div>\n'
+        if wl.get("sin_clasificar"):
+            html += (f'<div class="diag-box warn">{wl["sin_clasificar"]} cocheras con color no reconocido '
+                     '(ver línea [WAITLIST] Sin clasificar en el log).</div>\n')
+        if wl.get("warning"):
+            html += f'<div class="diag-box warn">{esc(wl["warning"])}</div>\n'
+    if hist:
+        rows = "".join(f"<tr><td>{esc(h['fecha'])}</td><td>{h['pre']} / {h['total']}</td><td>{esc(h['rangos'])}</td></tr>"
+                       for h in hist)
+        html += f"""<table><thead><tr><th>Run (fecha UTC)</th><th>Pre-reservadas</th><th>Rangos</th></tr></thead>
+<tbody>{rows}</tbody></table>\n"""
+    return html
+
+
 # ─── Screenshot handling ──────────────────────────────────────────────────────
 
 PRIORITY_PATTERNS = [
@@ -268,6 +528,7 @@ td.ev-label { font-family: system-ui, sans-serif; min-width: 90px; }
 .row-success { background: #f0fdf4; }
 .row-error { background: #fff1f2; }
 .row-warning { background: #fffbeb; }
+.narrativa { background: #f8fafc; border-left: 4px solid #0ea5e9; padding: 0.8rem 1rem; margin: 0.5rem 0 1rem; line-height: 1.55; border-radius: 0 4px 4px 0; }
 .diag-box { background: #f8fafc; border-left: 4px solid #6366f1; padding: 0.6rem 1rem; margin: 0.4rem 0; font-family: monospace; font-size: 0.875em; border-radius: 0 4px 4px 0; }
 .diag-box.ok { border-color: #22c55e; background: #f0fdf4; }
 .diag-box.warn { border-color: #f59e0b; background: #fffbeb; }
@@ -351,6 +612,7 @@ def build_html(
     lines: list[dict],
     screenshots: dict[str, str],
     raw_log: str,
+    hist: list | None = None,
 ) -> str:
     run_id = run_info.get("id", "?")
     conclusion = run_info.get("conclusion", "unknown")
@@ -409,9 +671,13 @@ def build_html(
             dc = diag_class(d)
             diag_html += f'<div class="diag-box {dc}">{esc(d)}</div>\n'
 
+    steps = extract_steps(lines)
+    steps_html = build_steps_html(steps, summary)
+    waitlist_html = build_waitlist_html(extract_waitlist(lines), steps, hist or [])
+
     # Timeline: only show key events (not every info line to keep it readable)
     KEY_TYPES = {"resumen", "diagnostico", "diagnostico_fallo", "error", "success",
-                 "warning", "fallback", "reserve_enabled", "rejected", "screenshot"}
+                 "warning", "fallback", "reserve_enabled", "rejected", "screenshot", "waitlist"}
 
     timeline_rows = ""
     for line in lines:
@@ -479,6 +745,8 @@ def build_html(
     <div class="meta">Run #{run_id} · {esc(created_fmt)} · Conclusión: <b>{esc(conclusion)}</b></div>
   </div>
   {stats_html}
+  {steps_html}
+  {waitlist_html}
   {diag_html}
   {timeline_html}
   {log_html}
@@ -495,6 +763,7 @@ def main():
     parser = argparse.ArgumentParser(description="Genera reporte HTML del workflow de reserva de cochera.")
     parser.add_argument("--run-id", type=int, default=None, help="ID del run de GitHub Actions")
     parser.add_argument("--output", default=None, help="Archivo HTML de salida")
+    parser.add_argument("--historial", type=int, default=10, help="Runs previos a revisar para el histórico de pre-reservas (0 = no)")
     parser.add_argument("--gh-token", default=None, help="GitHub token (o usa GH_TOKEN env var)")
     args = parser.parse_args()
 
@@ -551,8 +820,14 @@ def main():
     except Exception as e:
         print(f"  Error descargando screenshots: {e}")
 
+    hist = []
+    if args.historial > 0:
+        print("Buscando histórico de pre-reservas...")
+        hist = get_waitlist_history(run_id, token, args.historial)
+        print(f"  {len(hist)} runs previos con snapshot")
+
     print("Generando HTML...")
-    html = build_html(run_info, summary, lines, screenshots, raw_log)
+    html = build_html(run_info, summary, lines, screenshots, raw_log, hist)
     Path(output_path).write_text(html, encoding="utf-8")
 
     print(f"\n{'='*60}")
@@ -562,6 +837,9 @@ def main():
     if summary.get("cochera"):
         print(f"Prioritaria:{summary.get('prioritaria', '?')}")
         print(f"Vía:        {summary.get('via', '?')}")
+    wl = extract_waitlist(lines)
+    if wl and "pre" in wl:
+        print(f"Pre-reserv.:{wl['pre']}/{wl['total']} ({wl['rangos']})")
     print(f"Reporte:    {output_path}")
     print(f"{'='*60}")
 

@@ -836,6 +836,171 @@ def _sesion_cochera(cochera_num: int, resultado: dict, lock: threading.Lock) -> 
             browser.close()
 
 
+# ─── Observador de pre-reservas (waitlist) ───────────────────────────────────
+# Sesión extra, de sólo lectura: entra al mapa apenas aparece DETAILS (16:00:0x),
+# antes de que RESERVE se habilite para nadie (~16:00:10), y lee el color de la
+# barra de cada cochera en el sidebar. Lo que ya está rojo en ese momento no pudo
+# reservarse a mano → fue pre-asignado (waitlist del mediodía o fija).
+# Nunca clickea cocheras ni RESERVE; cualquier error se loguea y se ignora.
+OBSERVADOR_WAITLIST = os.environ.get("OBSERVADOR_WAITLIST", "1") != "0"
+
+_SNAPSHOT_SIDEBAR_JS = """
+async () => {
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const parseRgb = s => {
+        const m = (s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/);
+        if (!m) return null;
+        if (m[4] !== undefined && +m[4] === 0) return null;
+        return [+m[1], +m[2], +m[3]];
+    };
+    const clasificar = rgb => {
+        if (!rgb) return 'desconocido';
+        const [r, g, b] = rgb;
+        if (r > 150 && r > g * 1.5 && r > b * 1.3) return 'rojo';
+        if (g > 120 && g > r * 1.2 && g > b * 0.9) return 'verde';
+        if (b > r * 1.15 && b > 90) return 'azul';
+        return 'otro';
+    };
+    const leerCard = btn => {
+        const h6 = btn.querySelector('h6');
+        if (!h6) return null;
+        const num = parseInt(h6.textContent.trim(), 10);
+        if (isNaN(num)) return null;
+        const p = btn.querySelector('p, .MuiTypography-body2, .MuiTypography-body1');
+        const zona = p ? p.textContent.trim() : '';
+        const root = btn.closest('[data-item-index]') || btn.parentElement || btn;
+        // La barra de estado es un div fino (≤8px) y ancho al pie de la card.
+        let color = null, raw = '';
+        for (const el of root.querySelectorAll('*')) {
+            const r = el.getBoundingClientRect();
+            if (r.height > 0 && r.height <= 8 && r.width >= 100) {
+                const bg = el.style.background || el.style.backgroundColor ||
+                           getComputedStyle(el).backgroundColor;
+                const rgb = parseRgb(bg);
+                if (rgb) { color = rgb; raw = bg; break; }
+            }
+        }
+        if (!color) {
+            const bar = root.querySelector('[style*="opacity: 0.72"]');
+            if (bar) { raw = bar.style.background || bar.style.backgroundColor || ''; color = parseRgb(raw); }
+        }
+        return {num, zona, estado: clasificar(color), raw: (raw || '').slice(0, 40)};
+    };
+
+    const item = document.querySelector('[data-item-index]');
+    let cont = item ? item.parentElement : null;
+    while (cont) {
+        const cs = getComputedStyle(cont);
+        if (['auto', 'scroll'].includes(cs.overflowY) || ['auto', 'scroll'].includes(cs.overflow)) break;
+        cont = cont.parentElement;
+    }
+    const vistos = {};
+    const recolectar = () => {
+        document.querySelectorAll('button.MuiCardActionArea-root').forEach(btn => {
+            const c = leerCard(btn);
+            if (c && !(c.num in vistos && vistos[c.num].estado !== 'desconocido')) vistos[c.num] = c;
+        });
+    };
+    if (cont) cont.scrollTop = 0;
+    await sleep(150);
+    recolectar();
+    if (cont) {
+        for (let pos = 0; pos <= cont.scrollHeight + 400; pos += 350) {
+            cont.scrollTop = pos;
+            await sleep(120);
+            recolectar();
+        }
+        cont.scrollTop = 0;
+    }
+    return Object.values(vistos);
+}
+"""
+
+
+def _rangos(nums: list) -> str:
+    """[211, 212, 213, 276] → '211-213, 276'"""
+    nums = sorted(set(nums))
+    if not nums:
+        return "—"
+    partes, ini, prev = [], nums[0], nums[0]
+    for n in nums[1:]:
+        if n == prev + 1:
+            prev = n
+            continue
+        partes.append(f"{ini}-{prev}" if ini != prev else f"{ini}")
+        ini = prev = n
+    partes.append(f"{ini}-{prev}" if ini != prev else f"{ini}")
+    return ", ".join(partes)
+
+
+def _loguear_snapshot(cards: list, t_ini, t_fin) -> None:
+    rojas  = sorted(c["num"] for c in cards if c["estado"] == "rojo")
+    libres = sorted(c["num"] for c in cards if c["estado"] in ("azul", "verde"))
+    otras  = sorted(c["num"] for c in cards if c["estado"] not in ("rojo", "azul", "verde"))
+    log.info(
+        f"[WAITLIST] Snapshot {t_ini.strftime('%H:%M:%S.%f')[:-3]}→{t_fin.strftime('%H:%M:%S.%f')[:-3]} ARG | "
+        f"total: {len(cards)} | pre-reservadas: {len(rojas)} | libres: {len(libres)} | sin_clasificar: {len(otras)}"
+    )
+    log.info(f"[WAITLIST] Pre-reservadas: {rojas} (rangos: {_rangos(rojas)})")
+    log.info(f"[WAITLIST] Libres: {libres}")
+    if otras:
+        crudos = {c["num"]: c["raw"] for c in cards if c["num"] in otras[:10]}
+        log.info(f"[WAITLIST] Sin clasificar: {otras} — colores crudos: {crudos}")
+    zonas = {}
+    for c in cards:
+        if c["estado"] == "rojo":
+            zonas[c["zona"] or "?"] = zonas.get(c["zona"] or "?", 0) + 1
+    if zonas:
+        log.info(f"[WAITLIST] Pre-reservadas por zona: {zonas}")
+
+
+def _sesion_observador(resultado: dict, lock: threading.Lock) -> None:
+    prefix = "obs"
+    try:
+        esperar_hasta_previa_apertura()
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            context = browser.new_context(
+                viewport={"width": 1440, "height": 900},
+                locale="es-AR",
+                timezone_id="America/Argentina/Buenos_Aires",
+            )
+            page = context.new_page()
+            try:
+                login(page)
+                limite = ahora_arg().replace(
+                    hour=HORA_APERTURA, minute=MINUTO_APERTURA, second=0, microsecond=0
+                ) + timedelta(seconds=60)
+                intento = 0
+                while True:
+                    if ahora_arg() > limite:
+                        log.warning(f"[{prefix}] [WAITLIST] DETAILS no apareció a tiempo — sin snapshot")
+                        return
+                    intento += 1
+                    if click_details_del_dia(page, 100 + intento):
+                        break
+                    time.sleep(3)
+                    page.goto(PARKALOT_URL, wait_until="networkidle")
+                    page.wait_for_timeout(1000)
+                try:
+                    page.wait_for_selector("button.MuiCardActionArea-root h6", timeout=5000)
+                except PlaywrightTimeoutError:
+                    pass
+                t_ini = ahora_arg()
+                cards = page.evaluate(_SNAPSHOT_SIDEBAR_JS) or []
+                t_fin = ahora_arg()
+                screenshot(page, f"{prefix}_waitlist_snapshot")
+                with lock:
+                    habilitado_antes = bool(resultado.get("reservado"))
+                if habilitado_antes:
+                    log.warning(f"[{prefix}] [WAITLIST] Snapshot tomado después de una reserva — puede incluir reservas manuales")
+                _loguear_snapshot(cards, t_ini, t_fin)
+            finally:
+                browser.close()
+    except Exception as e:
+        log.warning(f"[{prefix}] [WAITLIST] Observador falló (no afecta la reserva): {e}")
+
+
 def escribir_estado_cochera(cochera_num: int) -> None:
     """Escribe cochera_hoy.json para que el Shortcut de iPhone lo consulte."""
     estado = {
@@ -885,10 +1050,19 @@ def main():
         )
         for num in COCHERAS_PARALELAS
     ]
+    obs = None
+    if OBSERVADOR_WAITLIST:
+        obs = threading.Thread(
+            target=_sesion_observador, args=(resultado, lock), name="observador", daemon=True
+        )
     for t in threads:
         t.start()
+    if obs:
+        obs.start()
     for t in threads:
         t.join()
+    if obs:
+        obs.join(timeout=30)
 
     reservado = resultado.get("reservado", False)
     cochera_ganadora = resultado.get("cochera")
