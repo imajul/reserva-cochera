@@ -268,6 +268,44 @@ def _corregir_fecha_si_necesario(page, prefix: str):
         log.warning(f"No se pudo verificar fecha en página: {e}")
 
 
+_RESERVAS_EXISTENTES_JS = """
+() => {
+    const out = [];
+    for (const el of document.querySelectorAll('body *')) {
+        if (el.children.length !== 0) continue;
+        if ((el.textContent || '').trim().toLowerCase() !== 'booked') continue;
+        let a = el;
+        const ordRe = /(\\d{1,2})\\s*(st|nd|rd|th)\\b/i;
+        while (a && !ordRe.test(a.innerText || '')) a = a.parentElement;
+        if (!a) continue;
+        const txt = a.innerText || '';
+        const m = txt.match(ordRe);
+        const m2 = txt.match(/(\\d+)\\s+booked/i);
+        out.push({ord: (m[1] + m[2]).toLowerCase(), num: m2 ? +m2[1] : null});
+    }
+    return out;
+}
+"""
+
+
+def reserva_existente_manana(page):
+    """Si la home muestra la card de MAÑANA con 'NNN booked', devuelve NNN.
+
+    Cuando la cuenta ya tiene reserva para mañana, Parkalot muestra esa card
+    (con RELEASE) en vez del botón DETAILS: sin este chequeo el fallback
+    buscaba DETAILS durante 5 minutos y el run terminaba en 'failure'
+    aunque la cochera estuviera reservada (run 21/12, cochera 254).
+    """
+    manana_ordinal = _ordinal_en((ahora_arg().date() + timedelta(days=1)).day).lower()
+    try:
+        for r in page.evaluate(_RESERVAS_EXISTENTES_JS) or []:
+            if r.get("ord") == manana_ordinal and r.get("num"):
+                return int(r["num"])
+    except Exception as e:
+        log.debug(f"No se pudo verificar reserva existente: {e}")
+    return None
+
+
 def click_details_del_dia(page, intento: int = 0) -> bool:
     """Clickea el botón DETAILS de la card de MAÑANA. Nunca clickea el de hoy.
 
@@ -619,6 +657,79 @@ def _color_sidebar(page, cochera_num: int) -> str:
     return "desconocido"
 
 
+VERIF_TIMEOUT_SEG = 6.0      # máximo esperando un resultado tras el click
+VERIF_MIN_REHABILITADO = 1.0  # RESERVE habilitado antes de esto puede ser el estado previo al click
+
+
+def _click_y_verificar(page, reserve_btn, num: int, prefix: str) -> bool:
+    """Clickea RESERVE y espera la PRIMERA señal de resultado (sin esperas fijas).
+
+    Éxito:   aparece 'Booked for you' o el botón RELEASE.
+    Rechazo: aparece 'Not available' / 'Failed', o RESERVE vuelve a habilitarse.
+    Si en VERIF_TIMEOUT_SEG no hay señal: criterio anterior (RESERVE habilitado → rechazo).
+    """
+    t_click = ahora_arg()
+    log.info(f"[{prefix}] ✅ RESERVE habilitado a las {t_click.strftime('%H:%M:%S.%f')} — cochera {num}")
+    reserve_btn.click()
+    log.info(f"[{prefix}] Click RESERVE ✓")
+
+    exito = [page.get_by_text("Booked for you").first,
+             page.locator("button:has-text('Release')").first]
+    fallos = [("Not available", page.locator("text=Not available").first),
+              ("Failed", page.locator("text=Failed").first)]
+    confirm = page.locator(
+        "button:has-text('Confirm'), button:has-text('OK'), "
+        "button:has-text('Yes'), button:has-text('Aceptar')"
+    ).first
+    btn = page.locator("button.MuiLoadingButton-root:has-text('Reserve')").first
+
+    def _visible(loc) -> bool:
+        try:
+            return loc.is_visible()
+        except Exception:
+            return False
+
+    while (ahora_arg() - t_click).total_seconds() < VERIF_TIMEOUT_SEG:
+        for texto, loc in fallos:
+            if _visible(loc):
+                log.warning(f"[{prefix}] ⚠️ '{texto}' detectado — reserva rechazada por servidor "
+                            f"(+{(ahora_arg() - t_click).total_seconds():.2f}s)")
+                screenshot(page, f"{prefix}_rechazo_{num}")
+                return False
+        if any(_visible(loc) for loc in exito):
+            log.info(f"[{prefix}] Confirmación 'Booked for you'/RELEASE "
+                     f"(+{(ahora_arg() - t_click).total_seconds():.2f}s)")
+            screenshot(page, f"{prefix}_post_reserve_{num}")
+            log.info(f"[{prefix}] ✅ Reserva exitosa — Cochera {num}")
+            return True
+        if _visible(confirm):
+            try:
+                confirm.click()
+                log.info(f"[{prefix}] Confirmación aceptada ✓")
+            except Exception:
+                pass
+        if (ahora_arg() - t_click).total_seconds() >= VERIF_MIN_REHABILITADO:
+            try:
+                if _visible(btn) and btn.is_enabled():
+                    log.warning(f"[{prefix}] ⚠️ RESERVE volvió habilitado — reserva rechazada por el servidor")
+                    screenshot(page, f"{prefix}_fallo_verificacion_{num}")
+                    return False
+            except Exception:
+                pass
+        time.sleep(0.1)
+
+    # Sin señal clara: criterio anterior.
+    screenshot(page, f"{prefix}_resultado_{num}")
+    try:
+        if _visible(btn) and btn.is_enabled():
+            log.warning(f"[{prefix}] ⚠️ Sin confirmación y RESERVE habilitado — se asume rechazo")
+            return False
+    except Exception:
+        pass
+    log.info(f"[{prefix}] ✅ Reserva exitosa — Cochera {num} (sin 'Booked for you'; RESERVE no rehabilitado)")
+    return True
+
+
 def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: threading.Lock,
                           apertura_dt, deadline_global) -> bool:
     """
@@ -641,69 +752,33 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
             reserve_btn.wait_for(timeout=100)
 
             if reserve_btn.is_enabled():
-                # Reclamar el slot dentro del lock antes de clickear.
-                # Así solo UNA sesión procede — las demás ven "reservado" y salen.
+                # Reclamar el intento dentro del lock. Mientras una sesión verifica
+                # (en_curso), las demás NO clickean pero siguen vivas: si la reserva
+                # se rechaza, retoman al instante en vez de haber abandonado.
                 with lock:
                     if resultado.get("reservado"):
                         return False
-                    resultado["reservado"] = True
-                    resultado["cochera"] = num
-                ts = ahora_arg().strftime('%H:%M:%S.%f')
-                log.info(f"[{prefix}] ✅ RESERVE habilitado a las {ts} — cochera {num}")
-                # Click primero: la captura previa demoraba el click ~0.2s.
-                reserve_btn.click()
-                log.info(f"[{prefix}] Click RESERVE ✓")
-                screenshot(page, f"{prefix}_verde_{num}")
-                page.wait_for_timeout(3000)
-                screenshot(page, f"{prefix}_post_reserve_{num}")
+                    if resultado.get("en_curso"):
+                        ocupado = True
+                    else:
+                        ocupado = False
+                        resultado["en_curso"] = True
+                        resultado["cochera"] = num
+                if ocupado:
+                    time.sleep(0.05)
+                    continue
                 try:
-                    confirm = page.locator(
-                        "button:has-text('Confirm'), button:has-text('OK'), "
-                        "button:has-text('Yes'), button:has-text('Aceptar')"
-                    ).first
-                    confirm.wait_for(timeout=3000)
-                    confirm.click()
-                    page.wait_for_timeout(1500)
-                    screenshot(page, f"{prefix}_confirmacion_{num}")
-                    log.info(f"[{prefix}] Confirmación aceptada ✓")
-                except PlaywrightTimeoutError:
-                    pass
-                screenshot(page, f"{prefix}_resultado_{num}")
-
-                # Verificar que la reserva realmente se concretó.
-                # Caso 1: texto "Not available" o toast "Failed" → rechazo explícito del servidor.
-                # Caso 2: RESERVE volvió habilitado → rechazo silencioso.
-                for texto_fallo in ("Not available", "Failed"):
-                    try:
-                        page.locator(f"text={texto_fallo}").first.wait_for(
-                            state="visible", timeout=1500
-                        )
-                        log.warning(
-                            f"[{prefix}] ⚠️ '{texto_fallo}' detectado — reserva rechazada por servidor"
-                        )
-                        screenshot(page, f"{prefix}_rechazo_{num}")
-                        with lock:
-                            resultado["reservado"] = False
-                            resultado["cochera"] = None
-                        return False
-                    except PlaywrightTimeoutError:
-                        pass
-
-                try:
-                    btn_check = page.locator("button.MuiLoadingButton-root:has-text('Reserve')").first
-                    btn_check.wait_for(timeout=2000)
-                    if btn_check.is_enabled():
-                        log.warning(f"[{prefix}] ⚠️ RESERVE volvió habilitado — reserva rechazada por el servidor")
-                        screenshot(page, f"{prefix}_fallo_verificacion_{num}")
-                        with lock:
-                            resultado["reservado"] = False
-                            resultado["cochera"] = None
-                        return False
-                except PlaywrightTimeoutError:
-                    pass  # RESERVE desapareció o sigue disabled — reserva exitosa
-
-                log.info(f"[{prefix}] ✅ Reserva exitosa — Cochera {num}")
-                return True
+                    ok = _click_y_verificar(page, reserve_btn, num, prefix)
+                except Exception as e:
+                    log.warning(f"[{prefix}] Error verificando reserva de {num}: {e}")
+                    ok = False
+                with lock:
+                    resultado["en_curso"] = False
+                    if ok:
+                        resultado["reservado"] = True
+                    else:
+                        resultado["cochera"] = None
+                return ok
             else:
                 # Negro: captura cada 1s y verificar sidebar cada 2s para detectar rojo
                 now = ahora_arg()
@@ -897,9 +972,11 @@ async (stepMs) => {
         cont = cont.parentElement;
     }
     const vistos = {};
+    const posDe = {};
     const recolectar = () => {
         document.querySelectorAll('button.MuiCardActionArea-root').forEach(btn => {
             const c = leerCard(btn);
+            if (c && !(c.num in posDe) && cont) posDe[c.num] = cont.scrollTop;
             if (c && !(c.num in vistos && vistos[c.num].estado !== 'desconocido')) vistos[c.num] = c;
         });
     };
@@ -912,7 +989,13 @@ async (stepMs) => {
             await sleep(stepMs);
             recolectar();
         }
-        cont.scrollTop = 0;
+        // Dejar la lista posicionada en las prioritarias (252-258): el chequeo
+        // de verde mira solo las cards renderizadas. Con scrollTop=0 la lista
+        // virtual quedaba vacía y el verde nunca se detectaba (run 21/12).
+        const destino = [255, 254, 256, 257, 252, 253, 258].find(n => n in posDe);
+        cont.scrollTop = destino !== undefined ? posDe[destino] : 0;
+        cont.dispatchEvent(new Event('scroll'));
+        await sleep(200);
     }
     return Object.values(vistos);
 }
@@ -924,7 +1007,9 @@ async (stepMs) => {
 # la asignación de la waitlist ocurre en ese mismo instante (~16:00:10).
 _HAY_VERDE_JS = """
 () => {
-    for (const btn of document.querySelectorAll('button.MuiCardActionArea-root')) {
+    const btns = document.querySelectorAll('button.MuiCardActionArea-root');
+    if (!btns.length) return null;
+    for (const btn of btns) {
         const root = btn.closest('[data-item-index]') || btn.parentElement || btn;
         for (const el of root.querySelectorAll('*')) {
             const r = el.getBoundingClientRect();
@@ -940,6 +1025,22 @@ _HAY_VERDE_JS = """
         }
     }
     return false;
+}
+"""
+
+
+_REPOSICIONAR_JS = """
+() => {
+    const item = document.querySelector('[data-item-index]');
+    let el = item ? item.parentElement : null;
+    while (el) {
+        const cs = getComputedStyle(el);
+        if (['auto', 'scroll'].includes(cs.overflowY) || ['auto', 'scroll'].includes(cs.overflow)) break;
+        el = el.parentElement;
+    }
+    if (!el) return;
+    el.scrollTop = Math.max(0, el.scrollTop - 1);
+    el.dispatchEvent(new Event('scroll'));
 }
 """
 
@@ -1031,11 +1132,18 @@ def _sesion_observador(resultado: dict, lock: threading.Lock) -> None:
                 #    pueda clickear RESERVE: snapshot rápido apenas aparece el verde.
                 t_verde = None
                 limite_verde = apertura_dt + timedelta(seconds=40)
+                vacios = 0
                 while ahora_arg() <= limite_verde:
                     try:
-                        if page.evaluate(_HAY_VERDE_JS):
+                        hay = page.evaluate(_HAY_VERDE_JS)
+                        if hay:
                             t_verde = ahora_arg()
                             break
+                        if hay is None:
+                            vacios += 1
+                            if vacios % 20 == 1:
+                                log.warning(f"[{prefix}] [WAITLIST] Sidebar sin cards renderizadas — reposicionando")
+                                page.evaluate(_REPOSICIONAR_JS)
                     except Exception:
                         pass
                     time.sleep(0.05)
@@ -1181,6 +1289,15 @@ def main():
                         if click_details_del_dia(page, intentos):
                             url_mapa = page.url
                         else:
+                            existente = reserva_existente_manana(page)
+                            if existente:
+                                log.info(f"✅ La cuenta ya tiene reservada la cochera {existente} para mañana")
+                                screenshot(page, f"fallback_{intentos:03d}_reserva_existente")
+                                es_prio = existente in COCHERAS_PRIORIDAD
+                                log.info(f"[RESUMEN FINAL] ✅ Cochera: {existente} | Prioritaria: {'SÍ' if es_prio else 'NO'} | Vía: existente | Fecha: {fecha_manana_str()}")
+                                escribir_estado_cochera(existente)
+                                reservado = True
+                                break
                             time.sleep(INTERVALO_REINTENTO_SEG)
                             continue
                     reservado = seleccionar_y_reservar_cochera(page, intentos)
