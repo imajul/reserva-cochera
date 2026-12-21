@@ -265,6 +265,7 @@ def extract_steps(lines: list[dict]) -> dict:
         st["mapa"], _ = _find(lines, "Click en DETAILS de mañana ✓")
     st["primer_intento"], txt = _find(lines, "[DECISIÓN]")
     st["waitlist"], _ = _find(lines, "[WAITLIST] Snapshot")
+    st["verde"], _ = _find(lines, "[WAITLIST] Verde detectado")
     st["reserve_on"], txt = _find(lines, "RESERVE habilitado")
     m = re.search(r"cochera (\d+)", txt or "")
     st["reserve_on_cochera"] = int(m.group(1)) if m else None
@@ -302,7 +303,8 @@ def build_steps_html(st: dict, summary: dict) -> str:
          f"Buscan el botón DETAILS de mañana; reintentos sin éxito: {st.get('n_details_reintentos', 0)}."),
         ("mapa", "Mapa abierto", "Apareció DETAILS y la primera sesión entró al mapa."),
         ("primer_intento", "Cochera seleccionada", "Cada sesión clickea su cochera y vigila el botón RESERVE."),
-        ("waitlist", "Snapshot pre-reservas", "El observador lee el color de todas las cocheras (rojas = ya asignadas)."),
+        ("waitlist", "Snapshot entrada", "El observador lee el color de todas las cocheras al entrar al mapa."),
+        ("verde", "Apertura (verde)", "Las barras pasan de azul a verde: la reserva queda abierta y se asigna la waitlist."),
         ("reserve_on", "RESERVE habilitado",
          f"Parkalot habilita la reserva (cochera {st.get('reserve_on_cochera') or '?'})."),
         ("click", "Click RESERVE", "La sesión ganadora envía la reserva."),
@@ -364,32 +366,66 @@ def build_steps_html(st: dict, summary: dict) -> str:
 
 # ─── Pre-reservas (waitlist) ─────────────────────────────────────────────────
 
+_SNAP_RE = re.compile(
+    r"\[WAITLIST\] Snapshot(?:\[(\w+)\])? (\S+)→(\S+) ARG \| total: (\d+) \| pre-reservadas: (\d+) "
+    r"\| libres: (\d+) \| sin_clasificar: (\d+)"
+)
+_LISTA_RE = re.compile(r"(\[[\d, ]*\]) \(rangos: (.*)\)")
+
+
+def _lista_rangos(text: str):
+    m = _LISTA_RE.search(text)
+    if not m:
+        return [], "—"
+    try:
+        return json.loads(m.group(1)), m.group(2)
+    except Exception:
+        return [], m.group(2)
+
+
 def extract_waitlist(lines: list[dict]) -> dict | None:
-    """Parsea las líneas [WAITLIST] que loguea el observador."""
-    wl = None
+    """Parsea las líneas [WAITLIST] del observador.
+
+    Snapshots: 'entrada' (~16:00:02, antes de abrir), 'apertura' (apenas las
+    barras pasan a verde, ~16:00:10) y 'post15s'. Pre-reservadas = rojas en
+    'apertura' (o en el único snapshot, en logs viejos).
+    """
+    snaps, wl, warnings = {}, {}, []
     for l in lines:
         t = l["text"]
-        if "[WAITLIST] Snapshot" in t:
-            m = re.search(r"total: (\d+) \| pre-reservadas: (\d+) \| libres: (\d+) \| sin_clasificar: (\d+)", t)
-            if m:
-                wl = {"total": int(m.group(1)), "pre": int(m.group(2)), "libres": int(m.group(3)),
-                      "sin_clasificar": int(m.group(4)), "t": line_time(l),
-                      "rangos": "—", "lista": [], "zonas": None, "warning": None}
-        elif wl and "[WAITLIST] Pre-reservadas:" in t:
-            m = re.search(r"Pre-reservadas: (\[.*?\]) \(rangos: (.*)\)", t)
-            if m:
-                try:
-                    wl["lista"] = json.loads(m.group(1))
-                except Exception:
-                    pass
-                wl["rangos"] = m.group(2)
-        elif wl and "[WAITLIST] Pre-reservadas por zona" in t:
-            wl["zonas"] = t.split("zona:", 1)[-1].strip()
-        elif "[WAITLIST]" in t and ("después de una reserva" in t or "falló" in t or "no apareció" in t):
-            if wl:
-                wl["warning"] = t
-            else:
-                wl = {"error": t}
+        if "[WAITLIST]" not in t:
+            continue
+        m = _SNAP_RE.search(t)
+        if m:
+            et = m.group(1) or "entrada"
+            snaps[et] = {"total": int(m.group(4)), "rojas": int(m.group(5)), "libres": int(m.group(6)),
+                         "sin_clasificar": int(m.group(7)), "t": line_time(l),
+                         "desde": m.group(2), "hasta": m.group(3), "lista": [], "rangos": "—"}
+            continue
+        m = re.search(r"\[WAITLIST\] (?:Rojas\[(\w+)\]|Pre-reservadas):", t)
+        if m:
+            et = m.group(1) or "entrada"
+            if et in snaps:
+                snaps[et]["lista"], snaps[et]["rangos"] = _lista_rangos(t)
+            continue
+        if "Verde detectado" in t:
+            wl["t_verde"] = line_time(l)
+        elif "Asignadas en la apertura" in t:
+            wl["asignadas_apertura"] = _lista_rangos(t)
+        elif "Tomadas en los 15s" in t:
+            wl["manuales"] = _lista_rangos(t)
+        elif "por zona" in t:
+            et = re.search(r"\[(\w+)\]:", t)
+            wl.setdefault("zonas", {})[et.group(1) if et else "entrada"] = t.split(":", 3)[-1].strip()
+        elif any(k in t for k in ("falló", "no apareció", "No se detectó", "después de una reserva")):
+            warnings.append(t)
+    if not snaps:
+        return {"error": warnings[0]} if warnings else None
+    base = snaps.get("apertura") or snaps.get("entrada") or next(iter(snaps.values()))
+    wl.update({"snaps": snaps, "pre": base["rojas"], "total": base["total"], "libres": base["libres"],
+               "sin_clasificar": base["sin_clasificar"], "rangos": base["rangos"], "lista": base["lista"],
+               "t": base["t"], "warning": warnings[0] if warnings else None,
+               "zonas": (wl.get("zonas") or {}).get("apertura") or (wl.get("zonas") or {}).get("entrada")})
     return wl
 
 
@@ -429,23 +465,40 @@ def build_waitlist_html(wl: dict | None, st: dict, hist: list[dict]) -> str:
     elif "error" in wl:
         html += f'<div class="diag-box warn">{esc(wl["error"])}</div>\n'
     else:
-        confiable = True
-        nota = "Tomado antes de que RESERVE se habilitara para nadie: todo lo rojo ya estaba asignado (waitlist del mediodía o fija)."
-        if st.get("reserve_on") and wl.get("t") and wl["t"] > st["reserve_on"]:
-            confiable = False
-            nota = ("⚠️ El snapshot terminó DESPUÉS de que RESERVE se habilitara "
-                    f"({fmt_arg(wl['t'])} vs {fmt_arg(st['reserve_on'])}); puede incluir alguna reserva manual.")
+        snaps = wl["snaps"]
         html += f"""
 <div class="stat-row">
   <div class="stat-box"><div class="label">Pre-reservadas</div><div class="value">{wl['pre']} / {wl['total']}</div></div>
   <div class="stat-box"><div class="label">Rango(s)</div><div class="value" style="font-size:1rem">{esc(wl['rangos'])}</div></div>
   <div class="stat-box"><div class="label">Libres al abrir</div><div class="value">{wl['libres']}</div></div>
-  <div class="stat-box"><div class="label">Snapshot</div><div class="value" style="font-size:1rem">{fmt_arg(wl.get('t'))} ({fmt_rel(wl.get('t'), st.get('apertura'))})</div></div>
+  <div class="stat-box"><div class="label">Apertura (verde)</div><div class="value" style="font-size:1rem">{fmt_arg(wl.get('t_verde'))} ({fmt_rel(wl.get('t_verde'), st.get('apertura'))})</div></div>
 </div>
-<div class="diag-box {'ok' if confiable else 'warn'}">{esc(nota)}</div>
 """
+        filas = []
+        if "entrada" in snaps:
+            e = snaps["entrada"]
+            filas.append(("Antes de abrir", e["desde"], e["rojas"], e["rangos"],
+                          "Rojas al entrar al mapa (~16:00:02). Asignadas antes de la apertura (fijas o waitlist previa)."))
+        if wl.get("asignadas_apertura"):
+            lst, rg = wl["asignadas_apertura"]
+            filas.append(("Asignadas en la apertura", snaps.get("apertura", {}).get("desde", "—"), len(lst), rg,
+                          "Pasaron a rojo en el mismo instante en que todo se puso verde → asignación de la waitlist."))
+        if wl.get("manuales"):
+            lst, rg = wl["manuales"]
+            filas.append(("Tomadas en los 15s siguientes", snaps.get("post15s", {}).get("desde", "—"), len(lst), rg,
+                          "Reservas manuales/bots (incluye la nuestra)."))
+        if filas:
+            rows = "".join(f"<tr><td><b>{esc(a)}</b></td><td class='ts'>{esc(b)}</td><td>{c}</td><td>{esc(d)}</td><td>{esc(e)}</td></tr>"
+                           for a, b, c, d, e in filas)
+            html += f"""<table><thead><tr><th>Momento</th><th>Snapshot (ARG)</th><th>#</th><th>Cocheras</th><th>Interpretación</th></tr></thead>
+<tbody>{rows}</tbody></table>\n"""
+        ap = snaps.get("apertura")
+        if ap and st.get("click"):
+            if ap["t"] and ap["t"] > st["click"]:
+                html += ('<div class="diag-box warn">⚠️ El snapshot de apertura terminó después de nuestro click en RESERVE; '
+                         'puede incluir alguna reserva manual.</div>\n')
         if wl.get("zonas"):
-            html += f'<div class="diag-box">Por zona: {esc(wl["zonas"])}</div>\n'
+            html += f'<div class="diag-box">Por zona: {esc(str(wl["zonas"]))}</div>\n'
         if wl.get("sin_clasificar"):
             html += (f'<div class="diag-box warn">{wl["sin_clasificar"]} cocheras con color no reconocido '
                      '(ver línea [WAITLIST] Sin clasificar en el log).</div>\n')
