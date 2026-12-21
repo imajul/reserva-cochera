@@ -66,13 +66,6 @@ def debe_ejecutar_hoy() -> bool:
 def fecha_manana_str() -> str:
     return (ahora_arg().date() + timedelta(days=1)).strftime("%Y-%m-%d")
 
-_DIAS_ES = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-
-def mensaje_cochera(cochera_num: int) -> str:
-    fecha = ahora_arg().date() + timedelta(days=1)
-    dia = _DIAS_ES[fecha.weekday()]
-    return f"{dia} {fecha.strftime('%d/%m')}\nCochera {cochera_num}"
-
 def esperar_hasta_previa_apertura():
     ahora = ahora_arg()
     apertura = ahora.replace(hour=HORA_APERTURA, minute=MINUTO_APERTURA, second=0, microsecond=0)
@@ -528,7 +521,6 @@ def seleccionar_y_reservar_cochera(page, intento: int = 0, solo_cocheras: list =
             log.info(f"✅ Reserva exitosa — Cochera {cochera_num}")
             es_prioritaria = cochera_num in COCHERAS_PRIORIDAD
             log.info(f"[RESUMEN FINAL] ✅ Cochera: {cochera_num} | Prioritaria: {'SÍ' if es_prioritaria else 'NO'} | Vía: fallback | Fecha: {fecha_manana_str()}")
-            escribir_estado_cochera(cochera_num)
             enviar_whatsapp(
                 f"✅ Cochera {cochera_num} reservada para el {fecha_manana_str()} 🚗"
             )
@@ -641,6 +633,14 @@ _COLOR_JS = """
     return 'negro';
 }
 """
+
+
+def _not_available_visible(page) -> bool:
+    """True si la card expandida muestra 'Not available' (cochera ya tomada)."""
+    try:
+        return page.locator("text=Not available").first.is_visible()
+    except Exception:
+        return False
 
 
 def _color_sidebar(page, cochera_num: int) -> str:
@@ -787,6 +787,14 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
                     screenshot(page, f"{prefix}_negro_{num}_{ts}")
                     ultimo_screenshot_negro = now
                 if now >= apertura_dt:
+                    # Una cochera tomada muestra "Not available" en el bloque horario de
+                    # la card expandida (y NO tiene barra de color): sin este chequeo la
+                    # sesión esperaba hasta el deadline sobre una cochera ocupada
+                    # mientras otras seguían libres (run 21/12: 255 tomada, 254 libre).
+                    if _not_available_visible(page):
+                        log.info(f"[{prefix}] Cochera {num}: 'Not available' — tomada por otro, siguiente")
+                        screenshot(page, f"{prefix}_tomada_{num}")
+                        return False
                     if ultimo_check_sidebar is None or (now - ultimo_check_sidebar).total_seconds() >= 2:
                         color = _color_sidebar(page, num)
                         ultimo_check_sidebar = now
@@ -800,6 +808,10 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
             # RESERVE desapareció: chequear sidebar para confirmar si es rojo
             now = ahora_arg()
             if now >= apertura_dt:
+                if _not_available_visible(page):
+                    log.info(f"[{prefix}] Cochera {num}: RESERVE ausente + 'Not available' — tomada, siguiente")
+                    screenshot(page, f"{prefix}_tomada_{num}")
+                    return False
                 color = _color_sidebar(page, num)
                 if color == 'rojo':
                     log.info(f"[{prefix}] Cochera {num}: RESERVE ausente + sidebar roja — tomada, siguiente")
@@ -1177,21 +1189,6 @@ def _sesion_observador(resultado: dict, lock: threading.Lock) -> None:
         log.warning(f"[{prefix}] [WAITLIST] Observador falló (no afecta la reserva): {e}")
 
 
-def escribir_estado_cochera(cochera_num: int) -> None:
-    """Escribe cochera_hoy.json para que el Shortcut de iPhone lo consulte."""
-    estado = {
-        "cochera": cochera_num,
-        "fecha": fecha_manana_str(),
-        "mensaje": mensaje_cochera(cochera_num),
-    }
-    try:
-        with open("cochera_hoy.json", "w") as f:
-            json.dump(estado, f)
-        log.info(f"📋 cochera_hoy.json escrito: {estado['mensaje']}")
-    except Exception as e:
-        log.warning(f"No se pudo escribir cochera_hoy.json: {e}")
-
-
 def main():
     log.info("=" * 60)
     log.info("  Reserva automática de cochera — Parkalot")
@@ -1246,7 +1243,6 @@ def main():
     if reservado:
         es_prioritaria = cochera_ganadora in COCHERAS_PRIORIDAD
         log.info(f"[RESUMEN FINAL] ✅ Cochera: {cochera_ganadora} | Prioritaria: {'SÍ' if es_prioritaria else 'NO'} | Vía: paralela | Fecha: {fecha_manana_str()}")
-        escribir_estado_cochera(cochera_ganadora)
         enviar_whatsapp(
             f"✅ Cochera {cochera_ganadora} reservada para el {fecha_manana_str()} 🚗"
         )
@@ -1295,7 +1291,6 @@ def main():
                                 screenshot(page, f"fallback_{intentos:03d}_reserva_existente")
                                 es_prio = existente in COCHERAS_PRIORIDAD
                                 log.info(f"[RESUMEN FINAL] ✅ Cochera: {existente} | Prioritaria: {'SÍ' if es_prio else 'NO'} | Vía: existente | Fecha: {fecha_manana_str()}")
-                                escribir_estado_cochera(existente)
                                 reservado = True
                                 break
                             time.sleep(INTERVALO_REINTENTO_SEG)
