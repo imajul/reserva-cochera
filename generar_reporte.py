@@ -32,8 +32,6 @@ def gh(path: str, token: str = None, binary: bool = False):
     if token:
         env["GH_TOKEN"] = token
     cmd = ["gh", "api", path]
-    if binary:
-        cmd += ["--header", "Accept: application/octet-stream"]
     result = subprocess.run(cmd, capture_output=True, env=env)
     if result.returncode != 0:
         raise RuntimeError(f"gh api {path} failed: {result.stderr.decode()}")
