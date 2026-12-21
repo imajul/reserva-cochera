@@ -650,9 +650,10 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
                     resultado["cochera"] = num
                 ts = ahora_arg().strftime('%H:%M:%S.%f')
                 log.info(f"[{prefix}] ✅ RESERVE habilitado a las {ts} — cochera {num}")
-                screenshot(page, f"{prefix}_verde_{num}")
+                # Click primero: la captura previa demoraba el click ~0.2s.
                 reserve_btn.click()
                 log.info(f"[{prefix}] Click RESERVE ✓")
+                screenshot(page, f"{prefix}_verde_{num}")
                 page.wait_for_timeout(3000)
                 screenshot(page, f"{prefix}_post_reserve_{num}")
                 try:
@@ -845,7 +846,8 @@ def _sesion_cochera(cochera_num: int, resultado: dict, lock: threading.Lock) -> 
 OBSERVADOR_WAITLIST = os.environ.get("OBSERVADOR_WAITLIST", "1") != "0"
 
 _SNAPSHOT_SIDEBAR_JS = """
-async () => {
+async (stepMs) => {
+    stepMs = stepMs || 120;
     const sleep = ms => new Promise(r => setTimeout(r, ms));
     const parseRgb = s => {
         const m = (s || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)(?:,\\s*([\\d.]+))?/);
@@ -907,12 +909,37 @@ async () => {
     if (cont) {
         for (let pos = 0; pos <= cont.scrollHeight + 400; pos += 350) {
             cont.scrollTop = pos;
-            await sleep(120);
+            await sleep(stepMs);
             recolectar();
         }
         cont.scrollTop = 0;
     }
     return Object.values(vistos);
+}
+"""
+
+
+# Chequeo barato (sin scroll): ¿alguna card renderizada tiene la barra verde?
+# Las cocheras pasan de azul (no reservable) a verde en el instante de apertura;
+# la asignación de la waitlist ocurre en ese mismo instante (~16:00:10).
+_HAY_VERDE_JS = """
+() => {
+    for (const btn of document.querySelectorAll('button.MuiCardActionArea-root')) {
+        const root = btn.closest('[data-item-index]') || btn.parentElement || btn;
+        for (const el of root.querySelectorAll('*')) {
+            const r = el.getBoundingClientRect();
+            if (r.height > 0 && r.height <= 8 && r.width >= 100) {
+                const bg = el.style.background || el.style.backgroundColor || getComputedStyle(el).backgroundColor;
+                const m = (bg || '').match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/);
+                if (m) {
+                    const [r_, g, b] = [+m[1], +m[2], +m[3]];
+                    if (g > 120 && g > r_ * 1.2 && g > b * 0.9) return true;
+                    break;
+                }
+            }
+        }
+    }
+    return false;
 }
 """
 
@@ -933,16 +960,17 @@ def _rangos(nums: list) -> str:
     return ", ".join(partes)
 
 
-def _loguear_snapshot(cards: list, t_ini, t_fin) -> None:
+def _loguear_snapshot(cards: list, t_ini, t_fin, etiqueta: str = "entrada") -> list:
+    """Loguea un snapshot y devuelve la lista de cocheras rojas."""
     rojas  = sorted(c["num"] for c in cards if c["estado"] == "rojo")
     libres = sorted(c["num"] for c in cards if c["estado"] in ("azul", "verde"))
     otras  = sorted(c["num"] for c in cards if c["estado"] not in ("rojo", "azul", "verde"))
     log.info(
-        f"[WAITLIST] Snapshot {t_ini.strftime('%H:%M:%S.%f')[:-3]}→{t_fin.strftime('%H:%M:%S.%f')[:-3]} ARG | "
+        f"[WAITLIST] Snapshot[{etiqueta}] {t_ini.strftime('%H:%M:%S.%f')[:-3]}→{t_fin.strftime('%H:%M:%S.%f')[:-3]} ARG | "
         f"total: {len(cards)} | pre-reservadas: {len(rojas)} | libres: {len(libres)} | sin_clasificar: {len(otras)}"
     )
-    log.info(f"[WAITLIST] Pre-reservadas: {rojas} (rangos: {_rangos(rojas)})")
-    log.info(f"[WAITLIST] Libres: {libres}")
+    log.info(f"[WAITLIST] Rojas[{etiqueta}]: {rojas} (rangos: {_rangos(rojas)})")
+    log.info(f"[WAITLIST] Libres[{etiqueta}]: {libres}")
     if otras:
         crudos = {c["num"]: c["raw"] for c in cards if c["num"] in otras[:10]}
         log.info(f"[WAITLIST] Sin clasificar: {otras} — colores crudos: {crudos}")
@@ -951,7 +979,8 @@ def _loguear_snapshot(cards: list, t_ini, t_fin) -> None:
         if c["estado"] == "rojo":
             zonas[c["zona"] or "?"] = zonas.get(c["zona"] or "?", 0) + 1
     if zonas:
-        log.info(f"[WAITLIST] Pre-reservadas por zona: {zonas}")
+        log.info(f"[WAITLIST] Rojas por zona[{etiqueta}]: {zonas}")
+    return rojas
 
 
 def _sesion_observador(resultado: dict, lock: threading.Lock) -> None:
@@ -986,15 +1015,54 @@ def _sesion_observador(resultado: dict, lock: threading.Lock) -> None:
                     page.wait_for_selector("button.MuiCardActionArea-root h6", timeout=5000)
                 except PlaywrightTimeoutError:
                     pass
+                apertura_dt = ahora_arg().replace(
+                    hour=HORA_APERTURA, minute=MINUTO_APERTURA, second=0, microsecond=0
+                )
+
+                # 1) Entrada al mapa: lo rojo acá fue asignado ANTES de la apertura.
                 t_ini = ahora_arg()
-                cards = page.evaluate(_SNAPSHOT_SIDEBAR_JS) or []
+                cards = page.evaluate(_SNAPSHOT_SIDEBAR_JS, 120) or []
                 t_fin = ahora_arg()
-                screenshot(page, f"{prefix}_waitlist_snapshot")
-                with lock:
-                    habilitado_antes = bool(resultado.get("reservado"))
-                if habilitado_antes:
-                    log.warning(f"[{prefix}] [WAITLIST] Snapshot tomado después de una reserva — puede incluir reservas manuales")
-                _loguear_snapshot(cards, t_ini, t_fin)
+                screenshot(page, f"{prefix}_waitlist_entrada")
+                rojas_entrada = _loguear_snapshot(cards, t_ini, t_fin, "entrada")
+
+                # 2) Esperar el instante de apertura (barras azul → verde).
+                #    La waitlist se asigna en ese mismo instante, antes de que nadie
+                #    pueda clickear RESERVE: snapshot rápido apenas aparece el verde.
+                t_verde = None
+                limite_verde = apertura_dt + timedelta(seconds=40)
+                while ahora_arg() <= limite_verde:
+                    try:
+                        if page.evaluate(_HAY_VERDE_JS):
+                            t_verde = ahora_arg()
+                            break
+                    except Exception:
+                        pass
+                    time.sleep(0.05)
+                if not t_verde:
+                    log.warning(f"[{prefix}] [WAITLIST] No se detectó el verde de apertura — sin snapshot de apertura")
+                    return
+                log.info(f"[WAITLIST] Verde detectado a las {t_verde.strftime('%H:%M:%S.%f')[:-3]} ARG")
+                page.wait_for_timeout(150)
+                t_ini = ahora_arg()
+                cards = page.evaluate(_SNAPSHOT_SIDEBAR_JS, 40) or []
+                t_fin = ahora_arg()
+                screenshot(page, f"{prefix}_waitlist_apertura")
+                rojas_apertura = _loguear_snapshot(cards, t_ini, t_fin, "apertura")
+                nuevas = sorted(set(rojas_apertura) - set(rojas_entrada))
+                log.info(f"[WAITLIST] Asignadas en la apertura: {nuevas} (rangos: {_rangos(nuevas)})")
+
+                # 3) 15s después: lo que se agregue son reservas manuales/bots.
+                espera = (t_verde + timedelta(seconds=15) - ahora_arg()).total_seconds()
+                if espera > 0:
+                    time.sleep(espera)
+                t_ini = ahora_arg()
+                cards = page.evaluate(_SNAPSHOT_SIDEBAR_JS, 60) or []
+                t_fin = ahora_arg()
+                screenshot(page, f"{prefix}_waitlist_post")
+                rojas_post = _loguear_snapshot(cards, t_ini, t_fin, "post15s")
+                manuales = sorted(set(rojas_post) - set(rojas_apertura))
+                log.info(f"[WAITLIST] Tomadas en los 15s siguientes: {manuales} (rangos: {_rangos(manuales)})")
             finally:
                 browser.close()
     except Exception as e:
