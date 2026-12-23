@@ -869,11 +869,14 @@ def _sesion_cochera(cochera_num: int, resultado: dict, lock: threading.Lock) -> 
                     page.goto(PARKALOT_URL, wait_until="networkidle")
                     page.wait_for_timeout(1000)
 
-            # Deadline global: apertura + 60s
+            # Deadline global: apertura + 45s. RESERVE se habilita entre :10 y :16 y la
+            # reserva paralela más lenta registrada terminó a los 35s. Si a los 45s no
+            # hubo resultado, el mapa quedó desactualizado o las cocheras están tomadas:
+            # conviene pasar cuanto antes al fallback, que carga el mapa de nuevo.
             apertura_dt = ahora_arg().replace(
                 hour=HORA_APERTURA, minute=MINUTO_APERTURA, second=0, microsecond=0
             )
-            deadline_global = apertura_dt + timedelta(seconds=90)
+            deadline_global = apertura_dt + timedelta(seconds=45)
 
             # ── 2. Iterar cocheras: esta sesión arranca con cochera_num ───────
             otras = [c for c in COCHERAS_PRIORIDAD if c != cochera_num]
