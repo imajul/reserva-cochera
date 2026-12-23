@@ -730,15 +730,110 @@ def _click_y_verificar(page, reserve_btn, num: int, prefix: str) -> bool:
     return True
 
 
+# ─── Recarga escalonada ──────────────────────────────────────────────────────
+# Si nadie más reserva, el mapa abierto no se entera de la apertura y RESERVE queda
+# gris aunque la cochera esté libre (run 23/12: 90s perdidos en las 7 sesiones).
+# Cada sesión recarga en su propio turno: con 7 sesiones hay una página recién
+# cargada cada 0.5s mientras las demás siguen vigilando.
+RECARGA_INICIO_SEG       = 4.0   # primer turno, desde la apertura
+RECARGA_DESFASE_SEG      = 0.5   # separación entre sesiones
+RECARGA_PERIODO_SEG      = 3.5   # cada cuánto recarga una misma sesión
+RECARGA_FIN_RAPIDA_SEG   = 20.0  # RESERVE se habilita entre :10 y :16; después, más lento
+RECARGA_PERIODO_LENTO_SEG = 7.0
+RECARGA_VIGILANCIA_MIN_SEG = 1.0  # mínimo mirando el botón entre dos recargas
+
+_SELECTOR_LISTA = "button.MuiCardActionArea-root h6"
+_SELECTOR_EMAIL = "input[type='email'], input[name='email'], input[formcontrolname='email']"
+
+
+def _proxima_recarga(turno: int, desde, apertura_dt):
+    """Primer turno de recarga de la sesión `turno` que no sea anterior a `desde`."""
+    seg = RECARGA_INICIO_SEG + RECARGA_DESFASE_SEG * turno
+    minimo = (desde - apertura_dt).total_seconds()
+    while seg < minimo:
+        seg += RECARGA_PERIODO_SEG if seg < RECARGA_FIN_RAPIDA_SEG else RECARGA_PERIODO_LENTO_SEG
+    return apertura_dt + timedelta(seconds=seg)
+
+
+def _probar_recarga(page, prefix: str, resultado: dict, lock: threading.Lock) -> None:
+    """Antes de la apertura, comprueba que recargar no cierra la sesión.
+
+    Si la cierra, cada recarga costaría un login (~6s sin vigilar el botón): se marca
+    `recarga_cara` y las sesiones no recargan hasta pasada la ventana normal de apertura.
+    """
+    apertura_dt = ahora_arg().replace(
+        hour=HORA_APERTURA, minute=MINUTO_APERTURA, second=0, microsecond=0)
+    if (apertura_dt - ahora_arg()).total_seconds() < 25:
+        return
+    try:
+        page.reload(wait_until="networkidle", timeout=8000)
+        page.wait_for_timeout(1500)
+        if not page.locator(_SELECTOR_EMAIL).first.is_visible():
+            log.info(f"[RECARGA] [{prefix}] Prueba previa: la sesión sobrevive a la recarga ✓")
+            return
+    except Exception as e:
+        log.warning(f"[RECARGA] [{prefix}] Prueba previa falló: {e}")
+        return
+    log.warning(f"[RECARGA] [{prefix}] Prueba previa: recargar cierra la sesión — "
+                f"no se recarga hasta +{RECARGA_FIN_RAPIDA_SEG:.0f}s")
+    with lock:
+        resultado["recarga_cara"] = True
+    login(page)
+
+
+def _recargar_mapa(page, num: int, prefix: str) -> bool:
+    """Recarga de verdad el mapa y vuelve a seleccionar la cochera `num`.
+
+    Usa reload(): la URL lleva '#', y un goto() a la misma URL no recarga la página.
+    Si la recarga no vuelve al mapa, entra de nuevo por login/DETAILS.
+    """
+    t0 = ahora_arg()
+    try:
+        page.reload(wait_until="domcontentloaded", timeout=8000)
+        page.locator(
+            f"{_SELECTOR_LISTA}, {_SELECTOR_EMAIL}, :text('DETAILS')"
+        ).first.wait_for(state="visible", timeout=6000)
+        if page.locator(_SELECTOR_LISTA).count() == 0:
+            # El login puede verse un instante mientras se restaura la sesión.
+            try:
+                page.locator(f"{_SELECTOR_LISTA}, :text('DETAILS')").first.wait_for(
+                    state="visible", timeout=1500)
+            except PlaywrightTimeoutError:
+                pass
+        if page.locator(_SELECTOR_LISTA).count() == 0:
+            log.warning(f"[RECARGA] [{prefix}] La recarga no volvió al mapa — reingresando")
+            if page.locator(_SELECTOR_EMAIL).count() > 0:
+                login(page)
+            if not click_details_del_dia(page, 900):
+                return False
+            page.wait_for_selector(_SELECTOR_LISTA, timeout=6000)
+        ok = _buscar_y_clickear_cochera(page, num)
+    except Exception as e:
+        log.warning(f"[RECARGA] [{prefix}] Error recargando el mapa: {e}")
+        return False
+    btn = page.locator("button.MuiLoadingButton-root:has-text('Reserve')").first
+    try:
+        estado = "ausente" if btn.count() == 0 else ("HABILITADO" if btn.is_enabled() else "deshabilitado")
+    except Exception:
+        estado = "desconocido"
+    log.info(
+        f"[RECARGA] [{prefix}] Cochera {num}: iniciada {t0.strftime('%H:%M:%S.%f')[:-3]}, "
+        f"duró {(ahora_arg() - t0).total_seconds():.2f}s → RESERVE {estado}"
+    )
+    return ok
+
+
 def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: threading.Lock,
-                          apertura_dt, deadline_global) -> bool:
+                          apertura_dt, deadline_global, turno: int = 0) -> bool:
     """
     Con la cochera `num` ya seleccionada en el mapa, polling del botón RESERVE.
 
     - Verde (enabled)  → reserva y retorna True
     - Negro (disabled) → espera; chequea sidebar cada 2s para detectar rojo
     - Sidebar roja o RESERVE ausente post-apertura → retorna False inmediatamente
+    - Sigue sin habilitarse → recarga el mapa en su turno (ver _proxima_recarga)
     """
+    proxima_recarga = _proxima_recarga(turno, ahora_arg(), apertura_dt)
     ultimo_screenshot_negro = None
     ultimo_check_sidebar = None
 
@@ -746,6 +841,10 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
         with lock:
             if resultado.get("reservado"):
                 return False
+            no_recargar = resultado.get("en_curso") or (
+                resultado.get("recarga_cara")
+                and ahora_arg() < apertura_dt + timedelta(seconds=RECARGA_FIN_RAPIDA_SEG)
+            )
 
         reserve_btn = page.locator("button.MuiLoadingButton-root:has-text('Reserve')").first
         try:
@@ -802,6 +901,13 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
                             log.info(f"[{prefix}] Cochera {num}: sidebar roja — tomada por otro, siguiente")
                             screenshot(page, f"{prefix}_roja_{num}")
                             return False
+                    # Mientras otra sesión verifica su reserva no se recarga.
+                    if now >= proxima_recarga and not no_recargar:
+                        _recargar_mapa(page, num, prefix)
+                        proxima_recarga = _proxima_recarga(
+                            turno, ahora_arg() + timedelta(seconds=RECARGA_VIGILANCIA_MIN_SEG), apertura_dt
+                        )
+                        continue
                 time.sleep(0.1)
 
         except PlaywrightTimeoutError:
@@ -817,6 +923,12 @@ def _reservar_en_detalle(page, num: int, prefix: str, resultado: dict, lock: thr
                     log.info(f"[{prefix}] Cochera {num}: RESERVE ausente + sidebar roja — tomada, siguiente")
                     screenshot(page, f"{prefix}_roja_{num}")
                     return False
+                if now >= proxima_recarga and not no_recargar:
+                    _recargar_mapa(page, num, prefix)
+                    proxima_recarga = _proxima_recarga(
+                        turno, ahora_arg() + timedelta(seconds=RECARGA_VIGILANCIA_MIN_SEG), apertura_dt
+                    )
+                    continue
             time.sleep(0.1)
 
     log.warning(f"[{prefix}] Cochera {num}: deadline global expirado")
@@ -851,6 +963,7 @@ def _sesion_cochera(cochera_num: int, resultado: dict, lock: threading.Lock) -> 
         page = context.new_page()
         try:
             login(page)
+            _probar_recarga(page, prefix, resultado, lock)
 
             # ── 1. Click DETAILS en cuanto aparezca ──────────────────────────
             url_mapa = None
@@ -904,7 +1017,8 @@ def _sesion_cochera(cochera_num: int, resultado: dict, lock: threading.Lock) -> 
 
                 # ── 2c. Monitorear RESERVE ────────────────────────────────────
                 reservado = _reservar_en_detalle(
-                    page, num, prefix, resultado, lock, apertura_dt, deadline_global
+                    page, num, prefix, resultado, lock, apertura_dt, deadline_global,
+                    turno=COCHERAS_PRIORIDAD.index(cochera_num),
                 )
                 if reservado:
                     return
