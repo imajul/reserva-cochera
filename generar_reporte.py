@@ -537,6 +537,37 @@ def sort_screenshots(names: list[str]) -> list[str]:
     return sorted(names, key=sort_key)
 
 
+# Capturas que se incrustan en el reporte: (patrón, máximo por grupo), de mayor a
+# menor importancia. El resto queda en el artifact de GitHub Actions (30 días).
+# Con las ~170 del run el HTML pesaba 30 MB.
+MAX_SCREENSHOTS = 15
+CLAVE_PATTERNS = [
+    (r"_post_reserve_|resultado_|_reserva_existente|error_reserva", 3),
+    (r"_waitlist_", 3),
+    (r"_rechazo_|_fallo_verificacion_", 4),
+    (r"_error(_|$)|_sin_resultado|_todas_ocupadas|_sin_cocheras", 3),
+    (r"_tomada_|_roja_|_timeout_", 3),
+    (r"_post_details", 1),
+    (r"_sin_details", 1),
+]
+
+
+def select_key_screenshots(names: list[str], maximo: int = MAX_SCREENSHOTS) -> list[str]:
+    """Elige las capturas clave. Si un grupo excede su cupo, conserva las últimas."""
+    def num(name):
+        m = re.match(r"^(\d+)_", name)
+        return int(m.group(1)) if m else 9999
+
+    pendientes = sorted(names, key=num)
+    elegidas = []
+    for pat, cupo in CLAVE_PATTERNS:
+        grupo = [n for n in pendientes if re.search(pat, Path(n).stem)]
+        pendientes = [n for n in pendientes if n not in grupo]
+        elegidas += grupo[-cupo:]
+    # Sin ninguna clave (el run murió temprano): las últimas muestran dónde quedó.
+    return elegidas[:maximo] if elegidas else pendientes[-3:]
+
+
 def label_screenshot(filename: str) -> str:
     """Extract descriptive label from filename like 005_fallback_001_sel_160012345.png"""
     name = Path(filename).stem
@@ -862,12 +893,11 @@ def main():
                 zip_path = Path(tmpdir) / "screenshots.zip"
                 zip_path.write_bytes(zip_bytes)
                 with zipfile.ZipFile(zip_path) as zf:
-                    for name in zf.namelist():
-                        if name.lower().endswith(".png"):
-                            data = zf.read(name)
-                            b64 = base64.b64encode(data).decode()
-                            screenshots[Path(name).name] = f"data:image/png;base64,{b64}"
-            print(f"  {len(screenshots)} screenshots cargados")
+                    pngs = {Path(n).name: n for n in zf.namelist() if n.lower().endswith(".png")}
+                    for name in select_key_screenshots(list(pngs)):
+                        b64 = base64.b64encode(zf.read(pngs[name])).decode()
+                        screenshots[name] = f"data:image/png;base64,{b64}"
+            print(f"  {len(screenshots)} capturas clave de {len(pngs)}")
         else:
             print("  No se encontró artifact de screenshots")
     except Exception as e:

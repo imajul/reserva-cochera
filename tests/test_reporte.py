@@ -69,3 +69,26 @@ def test_html_incluye_secciones():
 
 def test_sin_waitlist():
     assert gr.extract_waitlist(gr.parse_log_lines("2026-12-20T19:00:00.000Z hola")) is None
+
+
+def test_capturas_clave_exito():
+    ruido = [f"{i:03d}_c255_negro_255_1600_{i}.png" for i in range(20, 150)]
+    clave = ["151_c258_rechazo_258_160011570195.png", "168_c257_post_reserve_257_160013551439.png",
+             "070_obs_waitlist_entrada_155959154000.png"]
+    assert set(gr.select_key_screenshots(ruido + clave)) == set(clave)
+
+
+def test_capturas_clave_respeta_maximo_y_conserva_ultimas():
+    nombres = [f"{i:03d}_fallback_{i:03d}_error_160200000000.png" for i in range(1, 60)]
+    nombres += [f"{i:03d}_c255_rechazo_255_160200000000.png" for i in range(60, 99)]
+    nombres += ["099_error_reserva_160600000000.png"]
+    sel = gr.select_key_screenshots(nombres)
+    assert len(sel) <= gr.MAX_SCREENSHOTS
+    assert "099_error_reserva_160600000000.png" in sel
+    assert "098_c255_rechazo_255_160200000000.png" in sel
+
+
+def test_capturas_clave_sin_coincidencias():
+    nombres = [f"{i:03d}_01_login_form_155950620065.png" for i in range(1, 9)]
+    assert gr.select_key_screenshots(nombres) == nombres[-3:]
+    assert gr.select_key_screenshots([]) == []
