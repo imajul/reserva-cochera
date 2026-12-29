@@ -58,7 +58,11 @@ jobs:
       - name: Instalar Chromium
         run: |
           playwright install chromium
-          playwright install-deps chromium || true
+          # Tope de 60s: normalmente tarda ~15s, pero el mirror de apt a veces baja a
+          # ~100 kB/s (22/12: 3m15s, 29/12: 4m35s) y el script arranca después de las
+          # 16:00. Se corre con sudo para que timeout pueda cortar también a apt.
+          sudo env "PATH=$PATH" "LD_LIBRARY_PATH=$LD_LIBRARY_PATH" \
+            timeout -k 5 60 "$(command -v playwright)" install-deps chromium || true
       - name: Guardar cache de Chromium
         if: always() && steps.cache-chromium.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
