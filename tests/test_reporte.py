@@ -92,3 +92,13 @@ def test_capturas_clave_sin_coincidencias():
     nombres = [f"{i:03d}_01_login_form_155950620065.png" for i in range(1, 9)]
     assert gr.select_key_screenshots(nombres) == nombres[-3:]
     assert gr.select_key_screenshots([]) == []
+
+
+def test_build_html_run_en_cola():
+    """Un run en cola trae conclusion = null: el reporte se genera igual y lo dice."""
+    run = {"id": 1, "status": "queued", "conclusion": None,
+           "created_at": "2026-12-30T18:55:31Z", "html_url": "https://example.com"}
+    html = gr.build_html(run, gr.extract_summary([]), [], {}, "")
+    assert "sin terminar (queued)" in html
+    assert "Run sin terminar" in html
+    assert "Sin reserva" not in html
