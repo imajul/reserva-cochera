@@ -699,7 +699,11 @@ def build_html(
     hist: list | None = None,
 ) -> str:
     run_id = run_info.get("id", "?")
-    conclusion = run_info.get("conclusion", "unknown")
+    # Mientras el run está en cola o corriendo, la API devuelve conclusion = null.
+    conclusion = run_info.get("conclusion")
+    sin_terminar = not conclusion
+    if sin_terminar:
+        conclusion = f"sin terminar ({run_info.get('status') or 'unknown'})"
     created_at = run_info.get("created_at", "")
     run_url = run_info.get("html_url", "#")
 
@@ -713,6 +717,8 @@ def build_html(
     # Header badge
     if success:
         status_html = '<span class="success">✅ Reserva exitosa</span>'
+    elif sin_terminar:
+        status_html = '<span class="warning-text">⏳ Run sin terminar</span>'
     else:
         status_html = '<span class="failure">❌ Sin reserva</span>'
 
